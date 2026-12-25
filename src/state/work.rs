@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     GpuId, Message, Monitor, Severity, State, Support,
-    edit::{Field, signed},
+    edit::{EXPERIMENTAL, Field, signed},
     experimental::NAME,
     log::What,
     text::sentence,
@@ -68,7 +68,7 @@ struct About {
     name: String,
     /// Settings for which nvoc reports no limits.
     unlimited: Vec<Setting>,
-    /// The voltage offsets that were not 0 before.
+    /// The voltages that were not 0 before.
     volts: Vec<Setting>,
 }
 
@@ -247,7 +247,10 @@ impl Monitor {
             }
         };
         // There are no such edits while it is off, but nothing may depend on that.
-        let allowed = self.experimental() || !action.is_experimental();
+        let allowed = match &action {
+            Action::Apply(s) if s.has_voltage() && !self.shows(Field::XbarVolts) => false,
+            _ => self.experimental() || !action.is_experimental(),
+        };
         allowed.then_some(Change { target, action })
     }
 
@@ -291,7 +294,7 @@ impl Monitor {
                 (Setting::SysMsvdd, gpu.sys_msvdd_offset_mv),
             ]
             .into_iter()
-            .filter(|(_, value)| value.is_some_and(|v| v != 0))
+            .filter(|(_, value)| value.is_some_and(|v| v != 0.))
             .map(|(setting, _)| setting)
             .collect(),
         };
@@ -418,10 +421,11 @@ impl Monitor {
         } else {
             ""
         };
+        let extras = Extras { gpu: self.gpu()?, limited: !self.lacks_voltages() };
         Some(Question {
             title: format!("Reset {}?", self.current()?.label()),
             detail: if experimental {
-                format!("{}{edits}", cleared(self.gpu()?))
+                format!("{}{edits}", extras.cleared())
             } else {
                 let how = match self.lacks_experimental() {
                     true => "update nvoc".into(),
@@ -430,7 +434,7 @@ impl Monitor {
                 format!(
                     "This clears the locked clocks, the core and memory offsets and the power \
                      limit of this GPU.{}{edits}",
-                    kept(self.gpu()?, &how)
+                    extras.kept(&how)
                 )
             },
             target,
@@ -439,9 +443,9 @@ impl Monitor {
     }
 }
 
-/// "XBAR", "SYS" or both, for those that have what `of` reads.
-fn domains(gpu: &Gpu, of: [fn(&Gpu) -> Option<i32>; 2], there: bool) -> Option<&'static str> {
-    match of.map(|read| read(gpu).is_some() == there) {
+/// "XBAR", "SYS" or both, for those fields that are so.
+fn domains(fields: [Field; 2], so: impl Fn(Field) -> bool) -> Option<&'static str> {
+    match fields.map(so) {
         [true, true] => Some("XBAR and SYS"),
         [true, false] => Some("XBAR"),
         [false, true] => Some("SYS"),
@@ -449,56 +453,87 @@ fn domains(gpu: &Gpu, of: [fn(&Gpu) -> Option<i32>; 2], there: bool) -> Option<&
     }
 }
 
-const OFFSETS: [fn(&Gpu) -> Option<i32>; 2] = [|g| g.xbar_offset_mhz, |g| g.sys_offset_mhz];
-const VOLTS: [fn(&Gpu) -> Option<i32>; 2] = [|g| g.xbar_msvdd_offset_mv, |g| g.sys_msvdd_offset_mv];
+const OFFSETS: [Field; 2] = [Field::Xbar, Field::Sys];
+const VOLTAGES: [Field; 2] = [Field::XbarVolts, Field::SysVolts];
 
-/// What an experimental reset does, as far as the reading tells.
-fn cleared(gpu: &Gpu) -> String {
-    let plural = |domains: &str| if domains.contains("and") { "s" } else { "" };
-    let mut all: Vec<String> =
-        ["the locked clocks", "the core and memory offsets", "the power limit"]
-            .map(Into::into)
-            .into();
-    let offsets = domains(gpu, OFFSETS, true).map(|d| format!("the {d} offset{}", plural(d)));
-    let volts = domains(gpu, VOLTS, true).map(|d| format!("the {d} voltage offset{}", plural(d)));
-    all.extend(offsets.into_iter().chain(volts));
-    let last = all.pop().unwrap_or_default();
-    let unread = domains(gpu, OFFSETS, false).map(|d| {
-        let it = if d.contains("and") { "them" } else { "it" };
-        format!(
-            " nvoc cannot read the {d} offset{} and may not be able to clear {it}. For an ordinary \
-             reset, switch off {NAME}.",
-            plural(d)
-        )
-    });
-    format!("This clears {} and {last}.{}", all.join(", "), unread.unwrap_or_default())
+/// What a reset has to do with the experimental settings of a GPU, as far as the reading tells.
+struct Extras<'a> {
+    gpu: &'a Gpu,
+    /// Whether a voltage without limits is one that nvoc cannot write.
+    limited: bool,
 }
 
-/// The experimental offsets that an ordinary reset leaves set. `how` they can be cleared.
-fn kept(gpu: &Gpu, how: &str) -> String {
-    let set = [
-        ("XBAR offset", gpu.xbar_offset_mhz, "MHz"),
-        ("SYS offset", gpu.sys_offset_mhz, "MHz"),
-        ("XBAR voltage offset", gpu.xbar_msvdd_offset_mv, "mV"),
-        ("SYS voltage offset", gpu.sys_msvdd_offset_mv, "mV"),
-    ];
-    let set = set.into_iter().filter_map(|(name, value, unit)| {
-        let value = value.filter(|&v| v != 0)?;
-        Some(format!("{name} ({} {unit})", signed(value.into())))
-    });
-    let unread = domains(gpu, OFFSETS, false).is_some();
-    match &set.collect::<Vec<_>>()[..] {
-        [] if unread => " XBAR and SYS offsets are not touched.".into(),
-        [] => String::new(),
-        [one] => {
-            let other =
-                if unread { " Other XBAR and SYS offsets are not touched either." } else { "" };
-            format!(" The {one} stays as it is. To clear it too, {how}.{other}")
+impl Extras<'_> {
+    fn is_read(&self, field: Field) -> bool {
+        field.current(self.gpu).is_some()
+    }
+
+    fn can_clear(&self, field: Field) -> bool {
+        let fixed = self.limited && field.is_voltage() && field.range(self.gpu).is_none();
+        self.is_read(field) && !fixed
+    }
+
+    /// Those that are not 0 and can be cleared, or not.
+    fn set(&self, clearable: bool) -> Vec<String> {
+        let set = EXPERIMENTAL.into_iter().filter(|&f| self.can_clear(f) == clearable);
+        set.filter_map(|field| {
+            let value = field.current(self.gpu).filter(|&v| v != 0.)?;
+            Some(format!("{} ({} {})", field.name(), signed(value), field.unit()))
+        })
+        .collect()
+    }
+
+    fn fixed(&self) -> String {
+        match &self.set(false)[..] {
+            [] => String::new(),
+            all => format!(" nvoc cannot change the {} on this card.", all.join(" and the ")),
         }
-        [rest @ .., last] => format!(
-            " The {} and {last} stay as they are. To clear them too, {how}.",
-            rest.join(", ")
-        ),
+    }
+
+    /// For a reset that includes them.
+    fn cleared(&self) -> String {
+        let plural = |domains: &str| if domains.contains("and") { "s" } else { "" };
+        let mut all: Vec<String> =
+            ["the locked clocks", "the core and memory offsets", "the power limit"]
+                .map(Into::into)
+                .into();
+        let offsets = domains(OFFSETS, |f| self.can_clear(f));
+        all.extend(offsets.map(|d| format!("the {d} offset{}", plural(d))));
+        let voltages = domains(VOLTAGES, |f| self.can_clear(f));
+        all.extend(voltages.map(|d| format!("the {d} voltage{}", plural(d))));
+        let last = all.pop().unwrap_or_default();
+        let unread = domains(OFFSETS, |f| !self.is_read(f)).map(|d| {
+            let it = if d.contains("and") { "them" } else { "it" };
+            format!(
+                " nvoc cannot read the {d} offset{} and may not be able to clear {it}. For an \
+                 ordinary reset, switch off {NAME}.",
+                plural(d)
+            )
+        });
+        let unread = unread.unwrap_or_default();
+        format!("This clears {} and {last}.{}{unread}", all.join(", "), self.fixed())
+    }
+
+    /// For an ordinary reset, which leaves them set. `how` they can be cleared.
+    fn kept(&self, how: &str) -> String {
+        let unread = OFFSETS.into_iter().any(|f| !self.is_read(f));
+        let kept = match &self.set(true)[..] {
+            [] if unread => " XBAR and SYS settings are not touched.".into(),
+            [] => String::new(),
+            [one] => {
+                let other = if unread {
+                    " Other XBAR and SYS settings are not touched either."
+                } else {
+                    ""
+                };
+                format!(" The {one} stays as it is. To clear it too, {how}.{other}")
+            }
+            [rest @ .., last] => format!(
+                " The {} and {last} stay as they are. To clear them too, {how}.",
+                rest.join(", ")
+            ),
+        };
+        kept + &self.fixed()
     }
 }
 
@@ -513,7 +548,9 @@ fn applied(outcome: &Outcome) -> Vec<Field> {
         Setting::PowerLimit => &[Field::Power],
         Setting::XbarOffset => &[Field::Xbar],
         Setting::SysOffset => &[Field::Sys],
-        Setting::MemClocks | Setting::XbarMsvdd | Setting::SysMsvdd | Setting::Unknown => &[],
+        Setting::XbarMsvdd => &[Field::XbarVolts],
+        Setting::SysMsvdd => &[Field::SysVolts],
+        Setting::MemClocks | Setting::Unknown => &[],
     })
     .copied()
     .collect()
@@ -677,15 +714,15 @@ fn line(about: &About, fated: &Fated) -> Line {
         Setting::PowerLimit => "Power limit",
         Setting::XbarOffset => "XBAR offset",
         Setting::SysOffset => "SYS offset",
-        Setting::XbarMsvdd => "XBAR voltage offset",
-        Setting::SysMsvdd => "SYS voltage offset",
+        Setting::XbarMsvdd => "XBAR voltage",
+        Setting::SysMsvdd => "SYS voltage",
         Setting::Unknown => "Unknown setting",
     };
     let asked = match fated.sent {
         Sent::Clocks(min, max) => format!("{min} to {max} MHz"),
-        Sent::Offset(mhz) => format!("{} MHz", signed(mhz.into())),
+        Sent::Offset(mhz) => format!("{} MHz", signed(mhz)),
         Sent::Percent(percent) => format!("{percent}%"),
-        Sent::Millivolts(mv) => format!("{} mV", signed(mv.into())),
+        Sent::Millivolts(mv) => format!("{} mV", signed(mv)),
         Sent::Default => "unlocked".into(),
     };
     // The watts are what the percentage became.

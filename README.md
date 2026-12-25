@@ -48,7 +48,7 @@ exec /usr/lib/mate-polkit/polkit-mate-authentication-agent-1
 - **Reset** restores the defaults and unlocks the clocks.
 - **Profiles** are saved per GPU. Loading one only fills in the controls, press Apply to use it.
 - **UI scale** is in the settings menu, top right, from 100% to 200%.
-- **Experimental OC**, in the same menu and off by default, adds XBAR and SYS offsets through an undocumented NVIDIA interface. Reset only clears them while it is on.
+- **Experimental OC**, in the same menu and off by default, adds XBAR and SYS offsets and voltages through an undocumented NVIDIA interface. Reset only clears them while it is on.
 
 Profiles and settings are stored in `~/.config/nvoc-gui/`.
 

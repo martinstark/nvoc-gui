@@ -1,8 +1,12 @@
-//! The XBAR and SYS offsets, which are only there if the user wants them.
+//! The XBAR and SYS settings, which are only there if the user wants them.
 
-use super::{EXPERIMENTAL, Message, Monitor, Row, Severity, Support, edit, log::What};
+use super::{
+    EXPERIMENTAL, Field, Message, Monitor, Row, Severity, Support, VOLTAGES, edit, log::What,
+};
 
 pub const NAME: &str = "Experimental OC";
+
+const VOLTS: [Field; 2] = [Field::XbarVolts, Field::SysVolts];
 
 /// The checkbox that shows them.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,20 +38,42 @@ impl Monitor {
         }
     }
 
-    /// Why they are not shown, if they are not.
-    pub(super) fn why_hidden(&self) -> Option<String> {
-        if !self.experimental {
-            Some(format!("{NAME} is off"))
-        } else {
-            self.lacks_experimental().then(|| "this nvoc lacks support".into())
+    /// Without this, nvoc may still reset them, but it does not say what it can write.
+    pub(super) fn lacks_voltages(&self) -> bool {
+        self.lacks_experimental() || matches!(&self.support, Support::Known(c) if !c.has(VOLTAGES))
+    }
+
+    /// Why a field is not shown, if it is not.
+    pub(super) fn why_hidden(&self, field: Field) -> Option<String> {
+        let lacks =
+            if field.is_voltage() { self.lacks_voltages() } else { self.lacks_experimental() };
+        match field.is_experimental() {
+            true if !self.experimental => Some(format!("{NAME} is off")),
+            true if lacks => Some("this nvoc lacks support".into()),
+            _ => None,
         }
     }
 
-    pub fn rows(&self) -> &'static [Row] {
-        if self.experimental() {
-            &Row::ALL
-        } else {
-            &Row::ALL[..Row::ALL.len() - edit::EXPERIMENTAL.len()]
+    pub(super) fn shows(&self, field: Field) -> bool {
+        self.why_hidden(field).is_none()
+    }
+
+    pub fn rows(&self) -> Vec<Row> {
+        let shown = |row: &Row| match *row {
+            Row::Slider(field) => self.shows(field),
+            Row::Clocks => true,
+        };
+        Row::ALL.into_iter().filter(shown).collect()
+    }
+
+    /// How far the voltages can go, if this GPU says so.
+    fn voltage_limits(&self) -> String {
+        let gpu = self.gpu();
+        let range = |field: Field| gpu.and_then(|gpu| field.range(gpu));
+        let [xbar, sys] = VOLTS.map(range);
+        match xbar.clone().or(sys.clone()).filter(|r| sys.is_none_or(|sys| sys == *r)) {
+            Some(r) if *r.start() == -r.end() => format!(" to ±{} mV", r.end()),
+            _ => String::new(),
         }
     }
 
@@ -76,13 +102,17 @@ impl Monitor {
         }
         self.experimental = on;
         if on {
-            self.post_app(
-                Severity::Warning,
-                &format!("{NAME} is on"),
-                "The XBAR and SYS offsets use an undocumented NVIDIA interface. A driver update can \
-                 break it."
-                    .into(),
+            let mut detail = String::from(
+                "XBAR and SYS use an undocumented NVIDIA interface that a driver update can break.",
             );
+            let writable = |gpu| VOLTS.iter().any(|f| f.is_known(gpu));
+            if self.shows(Field::XbarVolts) && self.gpu().is_none_or(writable) {
+                detail += &format!(
+                    " nvoc limits the voltages{}, and their real effect is not verified.",
+                    self.voltage_limits()
+                );
+            }
+            self.post_app(Severity::Warning, &format!("{NAME} is on"), detail);
         } else if self.drop_experimental() {
             self.post_app(
                 Severity::Info,
@@ -114,7 +144,7 @@ impl Monitor {
             self.post_app(
                 Severity::Warning,
                 &format!("{NAME} is on, but this nvoc does not support it"),
-                "The XBAR and SYS offsets are not shown. Update nvoc to change them.".into(),
+                "The XBAR and SYS settings are not shown. Update nvoc to change them.".into(),
             );
         }
     }

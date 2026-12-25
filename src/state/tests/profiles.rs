@@ -14,6 +14,8 @@ const EMPTY: Values = Values {
     clock_lock: None,
     xbar_offset_mhz: None,
     sys_offset_mhz: None,
+    xbar_voltage_mv: None,
+    sys_voltage_mv: None,
 };
 
 const FULL: Values = Values {
@@ -23,6 +25,8 @@ const FULL: Values = Values {
     clock_lock: Some(Clocks { min_mhz: 300, max_mhz: 2500 }),
     xbar_offset_mhz: None,
     sys_offset_mhz: None,
+    xbar_voltage_mv: None,
+    sys_voltage_mv: None,
 };
 
 /// What the controls of `gpu` show without an edit.
@@ -33,6 +37,8 @@ const READ: Values = Values {
     clock_lock: Some(Clocks { min_mhz: 200, max_mhz: 2860 }),
     xbar_offset_mhz: None,
     sys_offset_mhz: None,
+    xbar_voltage_mv: None,
+    sys_voltage_mv: None,
 };
 
 fn target(letter: &str) -> Target {
@@ -99,7 +105,7 @@ fn loading_fills_in_the_controls_and_applies_nothing() {
     };
     assert_eq!(settings(&m), Some(expected));
     assert!(m.waiting(at(2)).is_none() && m.work.is_none());
-    assert_eq!(m.slider(Field::Core).unwrap().value, -120);
+    assert_eq!(m.slider(Field::Core).unwrap().value, -120.);
     let (severity, title, detail) = told(&m);
     assert_eq!(severity, Severity::Info);
     assert_eq!(
@@ -115,6 +121,8 @@ const READ_SETTINGS: Settings = Settings {
     power_percent: Some(100),
     xbar_mhz: None,
     sys_mhz: None,
+    xbar_mv: None,
+    sys_mv: None,
 };
 
 #[test]
@@ -214,7 +222,7 @@ fn what_was_not_applied_of_a_loaded_profile_stays() {
 /// The settings that the window highlights, and those that it shows as wrong.
 pub fn marked(m: &Monitor) -> [Vec<Row>; 2] {
     let hint = |row| match row {
-        Row::Slider(field) => m.hint(row, m.slider(field).map(|t| t.value)),
+        Row::Slider(field) => m.hint(row, m.slider(field).map(|t| t.value as i64)),
         Row::Clocks => m.hint(row, None),
     };
     let rows = |is: fn(&Hint) -> bool| Row::ALL.into_iter().filter(|r| is(&hint(*r))).collect();
@@ -359,7 +367,7 @@ fn values_outside_the_limits_are_marked_and_not_clamped() {
             Field::MinClock | Field::MaxClock => Row::Clocks,
             _ => Row::Slider(field),
         };
-        let at = m.slider(field).map(|t| t.value);
+        let at = m.slider(field).map(|t| t.value as i64);
         assert!(matches!(m.hint(row, at), Hint::Problem(_)), "{values:?}");
         assert!(!m.can(Act::Apply) && !m.can(Act::Preview), "{values:?}");
         assert!(m.press(Act::Apply).is_none());

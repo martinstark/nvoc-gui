@@ -1,6 +1,6 @@
 //! Edits that nvoc has not been told about yet.
 
-use std::{num::IntErrorKind, ops::RangeInclusive};
+use std::{fmt, num::IntErrorKind, ops::RangeInclusive};
 
 use super::{Brief, GpuId, Monitor, State};
 use crate::nvoc::{ClockLock, Gpu, Settings};
@@ -14,33 +14,51 @@ pub enum Field {
     MinClock,
     MaxClock,
     Xbar,
+    XbarVolts,
     Sys,
+    SysVolts,
 }
 
 /// The fields that are only there with the experimental ones switched on.
-pub(super) const EXPERIMENTAL: [Field; 2] = [Field::Xbar, Field::Sys];
+pub(super) const EXPERIMENTAL: [Field; 4] =
+    [Field::Xbar, Field::XbarVolts, Field::Sys, Field::SysVolts];
 
 /// The two halves of the clock lock.
 const CLOCKS: [Field; 2] = [Field::MinClock, Field::MaxClock];
 
 impl Field {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Core,
         Self::Memory,
         Self::Power,
         Self::MinClock,
         Self::MaxClock,
         Self::Xbar,
+        Self::XbarVolts,
         Self::Sys,
+        Self::SysVolts,
     ];
 
     pub(super) fn is_experimental(self) -> bool {
         EXPERIMENTAL.contains(&self)
     }
 
-    /// nvoc writes an experimental offset only if it can read it and its limits.
+    pub(super) fn is_voltage(self) -> bool {
+        matches!(self, Self::XbarVolts | Self::SysVolts)
+    }
+
+    /// nvoc writes an experimental value only if it can read it and its limits.
     pub(super) fn is_known(self, gpu: &Gpu) -> bool {
         !self.is_experimental() || (self.current(gpu).is_some() && self.range(gpu).is_some())
+    }
+
+    /// Said about one that is not known.
+    fn why_fixed(self, gpu: &Gpu) -> &'static str {
+        match self {
+            _ if !self.is_voltage() => "nvoc cannot read this offset, so it cannot be changed.",
+            _ if self.range(gpu).is_none() => "nvoc cannot change this voltage on this card.",
+            _ => "nvoc cannot read this voltage, so it cannot be changed.",
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -51,7 +69,9 @@ impl Field {
             Self::MinClock => "Lowest core clock",
             Self::MaxClock => "Highest core clock",
             Self::Xbar => "XBAR offset",
+            Self::XbarVolts => "XBAR voltage",
             Self::Sys => "SYS offset",
+            Self::SysVolts => "SYS voltage",
         }
     }
 
@@ -61,24 +81,37 @@ impl Field {
     }
 
     pub fn unit(self) -> &'static str {
-        if self == Self::Power { "%" } else { "MHz" }
+        match self {
+            Self::Power => "%",
+            Self::XbarVolts | Self::SysVolts => "mV",
+            _ => "MHz",
+        }
     }
 
-    fn step(self) -> i64 {
-        if self == Self::Power { 1 } else { 10 }
+    fn step(self) -> f64 {
+        match self {
+            Self::Power => 1.,
+            // Their limits are close to each other.
+            Self::XbarVolts | Self::SysVolts => 5.,
+            _ => 10.,
+        }
     }
 
-    /// What the reading says, as the number to type for it.
-    fn current(self, gpu: &Gpu) -> Option<i64> {
+    /// What the reading says, as the number to type for it. Only the experimental ones can be
+    /// fractional, and nvoc takes no such number.
+    pub(super) fn current(self, gpu: &Gpu) -> Option<f64> {
         match (self, &gpu.gpu_clock_lock) {
-            (Self::Core, _) => gpu.gpu_offset_mhz.map(i64::from),
-            (Self::Memory, _) => gpu.mem_offset_mhz.map(i64::from),
-            (Self::Xbar, _) => gpu.xbar_offset_mhz.map(i64::from),
-            (Self::Sys, _) => gpu.sys_offset_mhz.map(i64::from),
+            (Self::Core, _) => gpu.gpu_offset_mhz.map(f64::from),
+            (Self::Memory, _) => gpu.mem_offset_mhz.map(f64::from),
+            (Self::Xbar, _) => gpu.xbar_offset_mhz,
+            (Self::Sys, _) => gpu.sys_offset_mhz,
+            (Self::XbarVolts, _) => gpu.xbar_msvdd_offset_mv,
+            (Self::SysVolts, _) => gpu.sys_msvdd_offset_mv,
             (Self::Power, _) => {
                 let same = PowerLimits::of(gpu).zip(whole(gpu.power_limit_w));
                 same.and_then(|(limits, watts)| limits.percent(watts))
                     .or(whole(gpu.power_limit_percent))
+                    .map(|percent| percent as f64)
             }
             (Self::MinClock, Some(ClockLock::Locked { min_mhz, .. })) => Some((*min_mhz).into()),
             (Self::MaxClock, Some(ClockLock::Locked { max_mhz, .. })) => Some((*max_mhz).into()),
@@ -94,6 +127,8 @@ impl Field {
             Self::Memory => range(gpu.mem_offset_min_mhz, gpu.mem_offset_max_mhz),
             Self::Xbar => range(gpu.xbar_offset_min_mhz, gpu.xbar_offset_max_mhz),
             Self::Sys => range(gpu.sys_offset_min_mhz, gpu.sys_offset_max_mhz),
+            Self::XbarVolts => range(gpu.xbar_msvdd_offset_min_mv, gpu.xbar_msvdd_offset_max_mv),
+            Self::SysVolts => range(gpu.sys_msvdd_offset_min_mv, gpu.sys_msvdd_offset_max_mv),
             Self::Power => PowerLimits::of(gpu).map(|l| l.range()),
             Self::MinClock | Self::MaxClock => None,
         }
@@ -103,20 +138,20 @@ impl Field {
     /// What nvoc's option can hold.
     fn possible(self) -> RangeInclusive<i64> {
         match self {
-            Self::Core | Self::Memory | Self::Xbar | Self::Sys => i32::MIN.into()..=i32::MAX.into(),
             Self::Power | Self::MinClock | Self::MaxClock => 0..=u32::MAX.into(),
+            _ => i32::MIN.into()..=i32::MAX.into(),
         }
     }
 
     /// `value` with its unit, and for the power limit what it means in watts.
-    fn show(self, value: i64, gpu: &Gpu) -> String {
+    pub(super) fn show(self, value: i64, gpu: &Gpu) -> String {
         match self {
-            Self::Core | Self::Memory | Self::Xbar | Self::Sys => format!("{} MHz", signed(value)),
             Self::Power => match PowerLimits::of(gpu) {
                 Some(limits) => format!("{value}% ({} W)", limits.watts(value)),
                 None => format!("{value}%"),
             },
             Self::MinClock | Self::MaxClock => format!("{value} MHz"),
+            _ => format!("{} {}", signed(value), self.unit()),
         }
     }
 
@@ -125,13 +160,13 @@ impl Field {
         let (low, high) = range.into_inner();
         Some(match self {
             Self::Power => format!("{} to {}", self.show(low, gpu), self.show(high, gpu)),
-            _ => format!("{} to {} MHz", signed(low), signed(high)),
+            _ => format!("{} to {} {}", signed(low), signed(high), self.unit()),
         })
     }
 
     fn check(self, text: &str, gpu: &Gpu) -> Result<i64, String> {
         if !self.is_known(gpu) {
-            return Err("nvoc cannot read this offset any more. Discard the change.".into());
+            return Err("nvoc cannot change this any more. Discard the change.".into());
         }
         let value = parse(text)?;
         if let Some(range) = self.range(gpu) {
@@ -154,8 +189,8 @@ fn narrow<T: TryFrom<i64>>(value: i64) -> Result<T, String> {
     T::try_from(value).map_err(|_| TOO_LARGE.into())
 }
 
-pub fn signed(value: i64) -> String {
-    if value == 0 { "0".into() } else { format!("{value:+}") }
+pub fn signed<T: fmt::Display + Default + PartialEq>(value: T) -> String {
+    if value == T::default() { "0".into() } else { format!("{value:+}") }
 }
 
 /// nvoc works with whole watts and percents.
@@ -173,6 +208,12 @@ pub(super) fn parse(text: &str) -> Result<i64, String> {
         _ if text.parse::<f64>().is_ok() => Err("Enter a whole number.".into()),
         _ => Err("This is not a number.".into()),
     })
+}
+
+/// The number in a field. It is whole, unless it repeats a reading that is not.
+fn number(text: &str, current: Option<f64>) -> Option<f64> {
+    let repeated = |c: &f64| c.fract() != 0. && text.trim().parse() == Ok(*c);
+    parse(text).ok().map(|v| v as f64).or(current.filter(repeated))
 }
 
 fn blank(text: &str) -> bool {
@@ -237,13 +278,15 @@ pub enum Row {
 
 impl Row {
     /// The experimental ones come last.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Slider(Field::Core),
         Self::Slider(Field::Memory),
         Self::Slider(Field::Power),
         Self::Clocks,
         Self::Slider(Field::Xbar),
+        Self::Slider(Field::XbarVolts),
         Self::Slider(Field::Sys),
+        Self::Slider(Field::SysVolts),
     ];
 }
 
@@ -263,7 +306,7 @@ pub enum Hint {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub range: RangeInclusive<i64>,
-    pub value: i64,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -363,7 +406,9 @@ impl Edits {
             memory_mhz: self.value(Field::Memory, gpu)?,
             power_percent: self.value(Field::Power, gpu)?,
             xbar_mhz: self.value(Field::Xbar, gpu)?,
+            xbar_mv: self.value(Field::XbarVolts, gpu)?,
             sys_mhz: self.value(Field::Sys, gpu)?,
+            sys_mv: self.value(Field::SysVolts, gpu)?,
         })
     }
 
@@ -379,14 +424,15 @@ impl Edits {
         })
     }
 
-    /// Whether a core offset or a higher experimental one is sent without a clock lock, which it may
-    /// depend on.
+    /// Whether something is sent without a clock lock that may depend on one: a core offset, a
+    /// higher experimental one, or a lower voltage.
     pub(super) fn lacks_lock(&self, gpu: &Gpu) -> bool {
-        let raised = |&f: &Field| {
-            let typed = self.get(f).and_then(|text| parse(text).ok());
-            typed.is_some_and(|v| v > f.current(gpu).unwrap_or_default())
+        let riskier = |&f: &Field| {
+            let now = f.current(gpu).unwrap_or_default();
+            let typed = self.get(f).and_then(|text| number(text, None));
+            typed.is_some_and(|v| if f.is_voltage() { v < now } else { v > now })
         };
-        (self.has(Field::Core) || EXPERIMENTAL.iter().any(raised))
+        (self.has(Field::Core) || EXPERIMENTAL.iter().any(riskier))
             && CLOCKS.iter().all(|&f| !self.has(f))
     }
 
@@ -422,9 +468,9 @@ fn unsent_lock(gpu: &Gpu) -> Brief {
     }
 }
 
-fn same(text: &str, current: Option<i64>) -> bool {
+fn same(text: &str, current: Option<f64>) -> bool {
     match current {
-        Some(current) => parse(text) == Ok(current),
+        Some(_) => number(text, current) == current,
         None => blank(text),
     }
 }
@@ -441,7 +487,9 @@ impl Monitor {
         let none = Edits::default();
         let edits = self.edits().unwrap_or(&none);
         let mut all = edits.clone();
-        for field in Field::ALL.into_iter().filter(|&f| self.takes(f)) {
+        let fractional = self.fractional();
+        let whole = |f: &Field| !fractional.iter().any(|(other, _)| other == f);
+        for field in Field::ALL.into_iter().filter(|&f| self.takes(f) && whole(&f)) {
             let text = self.text(field);
             // Nothing is shown where nvoc reports nothing.
             if !blank(&text) {
@@ -449,6 +497,13 @@ impl Monitor {
             }
         }
         all.settings(gpu)
+    }
+
+    /// The fields that show a reading that cannot be sent as it is.
+    pub(super) fn fractional(&self) -> Vec<(Field, f64)> {
+        let shown = |f: &Field| self.takes(*f) && !self.edits().is_some_and(|e| e.has(*f));
+        let current = |f: Field| Some((f, f.current(self.gpu()?).filter(|v| v.fract() != 0.)?));
+        Field::ALL.into_iter().filter(shown).filter_map(current).collect()
     }
 
     /// The edits of the selected GPU, which stay with its UUID.
@@ -462,8 +517,7 @@ impl Monitor {
     /// Whether this field is there and can be changed on the selected GPU, unless everything is
     /// blocked.
     pub fn takes(&self, field: Field) -> bool {
-        (!field.is_experimental() || self.experimental())
-            && self.gpu().is_some_and(|gpu| field.is_known(gpu))
+        self.shows(field) && self.gpu().is_some_and(|gpu| field.is_known(gpu))
     }
 
     /// Takes what was typed or picked. Refused while the controls are blocked.
@@ -477,16 +531,22 @@ impl Monitor {
         self.settle_previews();
     }
 
-    /// One press of + or -. Stops at the ends of the range.
+    /// One press of + or -. Stops at the ends of the range, and at whole numbers. From outside
+    /// the range, only the way back to it is open.
     pub fn step(&mut self, field: Field, up: bool) {
         let Some(gpu) = self.gpu() else { return };
         // Nothing to count from while the text is not a number.
-        let Ok(value) = parse(&self.text(field)) else { return };
-        let to = value.saturating_add(if up { field.step() } else { -field.step() });
+        let Some(value) = number(&self.text(field), field.current(gpu)) else { return };
         let (low, high) = field.range(gpu).unwrap_or(field.possible()).into_inner();
-        let to = to.clamp(low, high);
-        if to != value {
-            self.edit(field, &to.to_string());
+        let near = value.clamp(low as f64, high as f64);
+        let to = match (near == value, up) {
+            (false, _) => near,
+            (_, true) => (value + field.step()).floor().min(high as f64),
+            (_, false) => (value - field.step()).ceil().max(low as f64),
+        };
+        let forward = if up { to > value } else { to < value };
+        if forward {
+            self.edit(field, &(to as i64).to_string());
         }
     }
 
@@ -521,7 +581,8 @@ impl Monitor {
     pub fn correction(&self, field: Field, typed: &str) -> Option<String> {
         let text = self.text(field);
         let edited = self.edits().is_some_and(|e| e.get(field).is_some());
-        let equal = !edited && !blank(&text) && parse(typed) == parse(&text);
+        let current = self.gpu().and_then(|gpu| field.current(gpu));
+        let equal = !edited && !blank(&text) && same(typed, current);
         (typed != text && !equal).then_some(text)
     }
 
@@ -530,8 +591,8 @@ impl Monitor {
         let gpu = self.gpu()?;
         let range = field.range(gpu).filter(|r| r.start() < r.end())?;
         let current = field.current(gpu)?;
-        let value = parse(&self.text(field)).unwrap_or(current);
-        Some(Track { value: value.clamp(*range.start(), *range.end()), range })
+        let value = number(&self.text(field), Some(current)).unwrap_or(current);
+        Some(Track { value: value.clamp(*range.start() as f64, *range.end() as f64), range })
     }
 
     /// `slider` is where the slider stands, if there is one.
@@ -565,7 +626,7 @@ impl Monitor {
             Row::Slider(field) => match edits.get(field).map(|text| field.check(text, gpu)) {
                 Some(Err(problem)) => Hint::Problem(problem.into()),
                 Some(Ok(value)) => {
-                    let what = if field.current(gpu) == Some(value) {
+                    let what = if field.current(gpu) == Some(value as f64) {
                         "Same as now, will be sent anyway"
                     } else {
                         "Not applied"
@@ -573,9 +634,7 @@ impl Monitor {
                     let value = field.show(slider.unwrap_or(value), gpu);
                     Hint::Pending(format!("{what}: {value}").into())
                 }
-                None if !field.is_known(gpu) => {
-                    Hint::Plain("nvoc cannot read this offset, so it cannot be changed.".into())
-                }
+                None if !field.is_known(gpu) => Hint::Plain(field.why_fixed(gpu).into()),
                 None => Hint::Plain(match field.show_range(gpu) {
                     Some(range) => range.into(),
                     None => "nvoc does not report the limits.".into(),

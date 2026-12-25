@@ -60,8 +60,9 @@ impl App {
                 Field::Power => "Power",
                 Field::MinClock => "Min",
                 Field::MaxClock => "Max",
-                Field::Xbar => "XBAR",
-                Field::Sys => "SYS",
+                // There is no room for more.
+                Field::Xbar | Field::XbarVolts => "XBAR",
+                Field::Sys | Field::SysVolts => "SYS",
             };
             let input = cx.new(|cx| {
                 let mut input = InputState::new(window, cx).placeholder(empty);

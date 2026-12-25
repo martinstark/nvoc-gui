@@ -2,7 +2,7 @@
 
 use super::{
     Brief, Hint, Message, Monitor, Question, Setting, Severity, Value,
-    edit::{EXPERIMENTAL, Edits, Field, parse, signed},
+    edit::{Edits, Field, parse, signed},
     log::What,
     text::sentence,
 };
@@ -13,13 +13,15 @@ use crate::{
 };
 
 /// What a profile can hold.
-const PARTS: [(&str, &[Field]); 6] = [
+const PARTS: [(&str, &[Field]); 8] = [
     ("core offset", &[Field::Core]),
     ("memory offset", &[Field::Memory]),
     ("power limit", &[Field::Power]),
     ("clock lock", &[Field::MinClock, Field::MaxClock]),
     ("XBAR offset", &[Field::Xbar]),
+    ("XBAR voltage", &[Field::XbarVolts]),
     ("SYS offset", &[Field::Sys]),
+    ("SYS voltage", &[Field::SysVolts]),
 ];
 
 /// The profiles of one GPU, as last read from the disk.
@@ -39,7 +41,9 @@ impl From<Settings> for Values {
                 .clocks_mhz
                 .map(|(min, max)| Clocks { min_mhz: min.into(), max_mhz: max.into() }),
             xbar_offset_mhz: s.xbar_mhz.map(i64::from),
+            xbar_voltage_mv: s.xbar_mv.map(i64::from),
             sys_offset_mhz: s.sys_mhz.map(i64::from),
+            sys_voltage_mv: s.sys_mv.map(i64::from),
         }
     }
 }
@@ -52,7 +56,9 @@ fn number(values: &Values, field: Field) -> Option<i64> {
         Field::MinClock => values.clock_lock.map(|c| c.min_mhz),
         Field::MaxClock => values.clock_lock.map(|c| c.max_mhz),
         Field::Xbar => values.xbar_offset_mhz,
+        Field::XbarVolts => values.xbar_voltage_mv,
         Field::Sys => values.sys_offset_mhz,
+        Field::SysVolts => values.sys_voltage_mv,
     }
 }
 
@@ -69,19 +75,27 @@ fn describe(values: &Values) -> String {
         values.power_limit_percent.map(|v| format!("power limit {v}%")),
         values.clock_lock.map(|c| format!("clock lock {} to {} MHz", c.min_mhz, c.max_mhz)),
         values.xbar_offset_mhz.map(|v| format!("XBAR offset {} MHz", signed(v))),
+        values.xbar_voltage_mv.map(|v| format!("XBAR voltage {} mV", signed(v))),
         values.sys_offset_mhz.map(|v| format!("SYS offset {} MHz", signed(v))),
+        values.sys_voltage_mv.map(|v| format!("SYS voltage {} mV", signed(v))),
     ];
     let parts: Vec<_> = parts.into_iter().flatten().collect();
     if parts.is_empty() { "nothing".into() } else { parts.join(", ") }
 }
 
-/// The offset that may need a clock lock that is not there.
+/// What may need a clock lock that is not there.
 fn lacks_lock(values: &Values) -> Option<&'static str> {
-    let high = |field| number(values, field).is_some_and(|v| v > 0);
+    let risky = |field: Field| {
+        number(values, field).is_some_and(|v| if field.is_voltage() { v < 0 } else { v > 0 })
+    };
     match values.clock_lock {
         Some(_) => None,
-        None if high(Field::Core) => Some("core offset"),
-        None => EXPERIMENTAL.into_iter().any(high).then_some("XBAR or SYS offset"),
+        None if risky(Field::Core) => Some("high core offset"),
+        None if risky(Field::Xbar) || risky(Field::Sys) => Some("high XBAR or SYS offset"),
+        None if risky(Field::XbarVolts) || risky(Field::SysVolts) => {
+            Some("low XBAR or SYS voltage")
+        }
+        None => None,
     }
 }
 
@@ -192,50 +206,64 @@ impl Monitor {
             });
         };
         let holds = |field| number(&profile.settings, field);
-        let hidden = |field| holds(field).is_some() && self.hides(field);
         let differing = parts(|field| {
-            !hidden(field) && holds(field).is_some_and(|v| parse(&self.text(field)) != Ok(v))
+            self.why_out(field).is_none()
+                && holds(field).is_some_and(|v| parse(&self.text(field)) != Ok(v))
         });
-        let hidden = parts(hidden).join(", ");
-        let why = self.why_left_out();
-        let also = match hidden.as_str() {
-            "" => String::new(),
-            _ => format!(" Not compared, since {why}: {hidden}."),
+        let left_out = self.left_out(&profile.settings);
+        let because = |(why, parts): &(String, Vec<_>)| {
+            format!("Not compared, since {why}: {}.", parts.join(", "))
         };
+        let also: Vec<_> = left_out.iter().map(because).collect();
+        let also = also.join(" ");
+        let with = |text: String, more: &str| format!("{text} {more}").trim_end().to_owned();
         if profile.settings == Values::default() {
             Hint::Plain("This profile is empty.".into())
         } else if self.gpu().is_some() && !self.can_use(&profile.settings) {
+            let all = left_out.into_iter().map(|(why, _)| why).collect::<Vec<_>>().join(" and ");
             let only = parts(|f| holds(f).is_some()).join(", ");
             Hint::Plain(Brief::new(
-                format!("Nothing to load, since {why}."),
-                format!("Nothing to load, since {why}. This profile only holds: {only}."),
+                format!("Nothing to load, since {all}."),
+                format!("Nothing to load, since {all}. This profile only holds: {only}."),
             ))
         } else if !differing.is_empty() {
             let differing = differing.join(", ");
-            let full = format!("The controls differ from this profile in: {differing}.{also}");
-            let short = match hidden.as_str() {
-                "" => format!("Differs in: {differing}."),
-                _ => format!("Differs in: {differing}. Not shown: {hidden}."),
+            let full = format!("The controls differ from this profile in: {differing}.");
+            let rest: Vec<_> = left_out.into_iter().flat_map(|(_, parts)| parts).collect();
+            let short = format!("Differs in: {differing}.");
+            let short = match &rest[..] {
+                [] => short,
+                rest => format!("{short} Not compared: {}.", rest.join(", ")),
             };
-            Hint::Plain(Brief::new(short, full))
-        } else if !hidden.is_empty() {
-            Hint::Plain(Brief::new(
-                format!("Not shown, since {why}: {hidden}."),
-                format!("The controls show the rest of this profile.{also}"),
-            ))
+            Hint::Plain(Brief::new(short, with(full, &also)))
+        } else if !also.is_empty() {
+            let full = with("The controls show the rest of this profile.".into(), &also);
+            Hint::Plain(Brief::new(also, full))
         } else {
             Hint::Match("The controls show this profile.".into())
         }
     }
 
-    /// Whether a value of this field has no place in the window.
-    fn hides(&self, field: Field) -> bool {
-        field.is_experimental() && !self.experimental()
+    /// Why the controls do not take a value, if they never do.
+    fn why_out(&self, field: Field) -> Option<String> {
+        self.why_hidden(field).or_else(|| {
+            let fixed = self.gpu().is_some_and(|gpu| !field.is_known(gpu));
+            fixed.then(|| "nvoc cannot change it on this GPU".into())
+        })
     }
 
-    /// Why an experimental offset of a profile stays out of the controls.
-    fn why_left_out(&self) -> String {
-        self.why_hidden().unwrap_or_else(|| "nvoc cannot read it on this GPU".into())
+    /// The parts of a profile that stay out of the controls, by reason.
+    fn left_out(&self, values: &Values) -> Vec<(String, Vec<&'static str>)> {
+        let mut all: Vec<(String, Vec<_>)> = vec![];
+        for (label, fields) in PARTS {
+            let mut held = fields.iter().filter(|&&f| number(values, f).is_some());
+            let Some(why) = held.find_map(|&f| self.why_out(f)) else { continue };
+            match all.iter_mut().find(|(w, _)| *w == why) {
+                Some((_, labels)) => labels.push(label),
+                None => all.push((why, vec![label])),
+            }
+        }
+        all
     }
 
     /// Whether any of it has a place in the controls.
@@ -257,10 +285,13 @@ impl Monitor {
         };
         let Profile { name, settings } = profile;
         // Whatever cannot be sent to this GPU stays out of the controls.
-        let left_out = parts(|f| number(&settings, f).is_some() && !self.takes(f));
+        let left_out = self.left_out(&settings);
+        let taken = |field| number(&settings, field).filter(|_| self.takes(field));
         let settings = Values {
-            xbar_offset_mhz: settings.xbar_offset_mhz.filter(|_| self.takes(Field::Xbar)),
-            sys_offset_mhz: settings.sys_offset_mhz.filter(|_| self.takes(Field::Sys)),
+            xbar_offset_mhz: taken(Field::Xbar),
+            xbar_voltage_mv: taken(Field::XbarVolts),
+            sys_offset_mhz: taken(Field::Sys),
+            sys_voltage_mv: taken(Field::SysVolts),
             ..settings
         };
         let values = Field::ALL.into_iter().filter_map(|f| Some((f, number(&settings, f)?)));
@@ -269,19 +300,18 @@ impl Monitor {
         self.settle_previews();
         let mut detail = vec![];
         let unstable = lacks_lock(&settings);
-        if let Some(offset) = unstable {
-            detail.push(format!("A high {offset} may be unstable without its clock lock."));
+        if let Some(what) = unstable {
+            detail.push(format!("A {what} may be unstable without its clock lock."));
         }
-        if !left_out.is_empty() {
-            let why = self.why_left_out();
-            detail.push(format!("Left out, since {why}: {}.", left_out.join(", ")));
+        for (why, parts) in &left_out {
+            detail.push(format!("Left out, since {why}: {}.", parts.join(", ")));
         }
         detail.push("This did not change the GPU.".into());
         if before.is_some_and(|e| !e.is_empty()) {
             detail.push("It replaced your changes that were not applied.".into());
         }
         let mut missing = self.missing(&settings);
-        missing.retain(|part| !left_out.contains(part));
+        missing.retain(|part| !left_out.iter().any(|(_, parts)| parts.contains(part)));
         if !missing.is_empty() {
             detail.push(format!("Not in it, so left alone: {}.", missing.join(", ")));
         }
@@ -297,7 +327,9 @@ impl Monitor {
 
     /// What is not in there, but could be.
     fn missing(&self, values: &Values) -> Vec<&'static str> {
-        parts(|f| number(values, f).is_none() && !self.hides(f))
+        let gpu = self.gpu();
+        let fixed = |f: Field| f.is_voltage() && gpu.is_some_and(|gpu| f.range(gpu).is_none());
+        parts(|f| number(values, f).is_none() && self.shows(f) && !fixed(f))
     }
 
     /// What Save would keep. If that is not possible, says why.
@@ -308,14 +340,25 @@ impl Monitor {
             (!empty).then_some(values).ok_or("nvoc reported no settings for the GPU.".into())
         });
         let unlocked = self.gpu()?.gpu_clock_lock == Some(ClockLock::Unlocked);
+        let fractional = self.fractional();
         match values {
             Ok(values) => {
                 let mut missing = self.missing(&values);
+                let known = parts(|field| fractional.iter().any(|(f, _)| *f == field));
+                missing.retain(|part| !known.contains(part));
                 let unlocked = unlocked && values.clock_lock.is_none();
                 missing.retain(|part| !unlocked || *part != "clock lock");
                 let mut detail = vec![format!("It will hold: {}.", describe(&values))];
                 if !missing.is_empty() {
                     detail.push(format!("Not known and left out: {}.", missing.join(", ")));
+                }
+                if !fractional.is_empty() {
+                    let show = |(f, v): &(Field, f64)| {
+                        format!("{} ({} {})", f.label(), signed(*v), f.unit())
+                    };
+                    let all: Vec<_> = fractional.iter().map(show).collect();
+                    let all = all.join(", ");
+                    detail.push(format!("Not a whole number and left out: {all}."));
                 }
                 if unlocked {
                     detail.push(
@@ -324,9 +367,9 @@ impl Monitor {
                             .into(),
                     );
                 }
-                if let Some(offset) = lacks_lock(&values) {
+                if let Some(what) = lacks_lock(&values) {
                     detail.push(format!(
-                        "A high {offset} may be unstable without its clock lock; to add one, \
+                        "A {what} may be unstable without its clock lock; to add one, \
                          cancel and enter both clocks."
                     ));
                 }

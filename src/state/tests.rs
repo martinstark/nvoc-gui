@@ -5,6 +5,7 @@ mod experimental;
 mod log;
 mod profiles;
 mod settings;
+mod voltages;
 mod work;
 
 const A: &str = r#"{"index":0,"name":"A","uuid":"GPU-a","gpu_clock_mhz":2000,"temp_c":40}"#;

@@ -2,7 +2,7 @@
 
 use std::{fmt, time::Duration};
 
-use super::{GpuId, Monitor, Reading, Row, State, Support, WINDOW, can_write};
+use super::{GpuId, Monitor, Reading, Row, State, Support, WINDOW, can_write, edit::signed};
 use crate::nvoc::{ClockLock, Error, Gpu};
 
 /// Readings that get a chart.
@@ -127,9 +127,9 @@ impl Setting {
     }
 }
 
-fn offset(label: &'static str, mhz: Option<i32>) -> Setting {
-    let number = mhz.map(|v| if v == 0 { "0".into() } else { format!("{v:+}") });
-    Setting { label, value: Value::new(number, "MHz"), note: "from stock".into() }
+fn offset(label: &'static str, value: Option<impl Into<f64>>, unit: &'static str) -> Setting {
+    let number = value.map(|v| signed(v.into()));
+    Setting { label, value: Value::new(number, unit), note: "from stock".into() }
 }
 
 /// In the order of `Row::ALL`.
@@ -142,8 +142,8 @@ fn settings(gpu: Option<&Gpu>) -> [Setting; Row::ALL.len()] {
         Some(ClockLock::Unknown) | None => Value::new(None, ""),
     };
     [
-        offset("Core offset", gpu.and_then(|g| g.gpu_offset_mhz)),
-        offset("Memory offset", gpu.and_then(|g| g.mem_offset_mhz)),
+        offset("Core offset", gpu.and_then(|g| g.gpu_offset_mhz), "MHz"),
+        offset("Memory offset", gpu.and_then(|g| g.mem_offset_mhz), "MHz"),
         Setting {
             label: "Power limit",
             value: Value::new(gpu.and_then(|g| g.power_limit_w).map(|w| w.to_string()), "W"),
@@ -155,8 +155,10 @@ fn settings(gpu: Option<&Gpu>) -> [Setting; Row::ALL.len()] {
             value: lock,
             note: Brief::new("last applied", "last applied by nvoc"),
         },
-        offset("XBAR offset", gpu.and_then(|g| g.xbar_offset_mhz)),
-        offset("SYS offset", gpu.and_then(|g| g.sys_offset_mhz)),
+        offset("XBAR offset", gpu.and_then(|g| g.xbar_offset_mhz), "MHz"),
+        offset("XBAR voltage", gpu.and_then(|g| g.xbar_msvdd_offset_mv), "mV"),
+        offset("SYS offset", gpu.and_then(|g| g.sys_offset_mhz), "MHz"),
+        offset("SYS voltage", gpu.and_then(|g| g.sys_msvdd_offset_mv), "mV"),
     ]
 }
 
@@ -249,7 +251,9 @@ impl Monitor {
 
     /// The rows with what is set now.
     pub fn settings(&self) -> impl Iterator<Item = (Row, Setting)> {
-        self.rows().iter().copied().zip(settings(self.gpu()))
+        let shown = self.rows();
+        let all = Row::ALL.into_iter().zip(settings(self.gpu()));
+        all.filter(move |(row, _)| shown.contains(row))
     }
 
     /// Why there are no current readings.

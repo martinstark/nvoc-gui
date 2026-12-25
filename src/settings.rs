@@ -45,7 +45,7 @@ impl fmt::Display for UiScale {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Settings {
     pub scale: UiScale,
-    /// Whether XBAR and SYS offsets can be changed.
+    /// Whether XBAR and SYS can be changed.
     pub experimental: bool,
 }
 

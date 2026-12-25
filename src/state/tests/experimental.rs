@@ -8,7 +8,7 @@ use crate::{
     profiles::{Clocks, Name, Profile, Values},
 };
 
-const FEATURES: [&str; 5] = [
+pub const FEATURES: [&str; 5] = [
     "apply.json",
     "reset.json",
     "experimental.json",
@@ -17,7 +17,7 @@ const FEATURES: [&str; 5] = [
 ];
 
 /// GPU A or B with XBAR at +100 and SYS at 0 MHz.
-fn card(index: u32, letter: &str) -> String {
+pub fn card(index: u32, letter: &str) -> String {
     let gpu = gpu(index, letter);
     let gpu = gpu.strip_suffix('}').unwrap();
     format!(
@@ -27,36 +27,36 @@ fn card(index: u32, letter: &str) -> String {
     )
 }
 
-fn with(on: bool, gpus: &[&str]) -> Monitor {
+pub fn with(on: bool, gpus: &[&str]) -> Monitor {
     let mut m = Monitor::new(on);
     m.record(info(gpus), poll(1));
     m.record_check(capabilities(&FEATURES), at(1));
     m
 }
 
-fn on() -> Monitor {
+pub fn on() -> Monitor {
     with(true, &[&card(0, "a"), &card(1, "b")])
 }
 
-fn target(letter: &str) -> Target {
+pub fn target(letter: &str) -> Target {
     Target::new(&format!("GPU-{letter}")).unwrap()
 }
 
-fn hint(m: &Monitor, field: Field) -> Hint {
-    m.hint(Row::Slider(field), m.slider(field).map(|t| t.value))
+pub fn hint(m: &Monitor, field: Field) -> Hint {
+    m.hint(Row::Slider(field), m.slider(field).map(|t| t.value as i64))
 }
 
-fn told(m: &Monitor) -> (Severity, String, String) {
+pub fn told(m: &Monitor) -> (Severity, String, String) {
     let Message { severity, title, detail } = newest(m).message;
     (severity, title, detail)
 }
 
-fn line(m: &Monitor, act: Act) -> String {
+pub fn line(m: &Monitor, act: Act) -> String {
     m.change(act).map(|c| c.args(false).join(" ")).unwrap_or_default()
 }
 
 /// Whether anything about XBAR or SYS could get to nvoc.
-fn sends_any(m: &Monitor) -> bool {
+pub fn sends_any(m: &Monitor) -> bool {
     let all = [Act::Preview, Act::Apply, Act::Reset].map(|act| line(m, act)).join(" ");
     ["experimental", "xbar", "sys"].iter().any(|word| all.contains(word))
 }
@@ -106,7 +106,7 @@ fn switched_on_there_are_two_more_offsets() {
     let (severity, title, detail) = told(&m);
     assert_eq!((severity, title.as_str()), (Severity::Warning, "Experimental OC is on"));
     assert!(detail.contains("undocumented NVIDIA interface"), "{detail}");
-    assert!(detail.contains("driver update can break it"), "{detail}");
+    assert!(detail.ends_with("a driver update can break."), "{detail}");
     assert_eq!(entries(&m).len(), 1);
 
     let rows: Vec<_> = m.settings().map(|(row, s)| (row, s.spoken())).collect();
@@ -118,7 +118,7 @@ fn switched_on_there_are_two_more_offsets() {
     assert_eq!(hint(&m, Field::Sys), Hint::Plain("-500 to +500 MHz".into()));
     assert_eq!(
         m.slider(Field::Xbar),
-        Some(crate::state::edit::Track { range: -1000..=1000, value: 100 })
+        Some(crate::state::edit::Track { range: -1000..=1000, value: 100. })
     );
 
     m.step(Field::Xbar, true);
@@ -205,7 +205,7 @@ fn an_nvoc_without_it_cannot_switch_it_on() {
     let mut m = Monitor::new(true);
     m.record(info(&[&card(0, "a")]), poll(1));
     // Before that is known, the rows are there, so that nothing moves later.
-    assert_eq!((m.rows().len(), m.blocked().is_some()), (6, true));
+    assert_eq!((m.rows().len(), m.blocked().is_some()), (8, true));
     assert_eq!(m.switch().note, Some("Checking what this nvoc supports…"));
     m.record_check(old(), at(1));
     m.record_check(old(), at(31));
@@ -280,7 +280,7 @@ fn a_reset_says_what_it_does_with_the_offsets() {
     let question = m.reset_question().unwrap();
     assert!(question.experimental);
     let all = "This clears the locked clocks, the core and memory offsets, the power limit, the \
-               XBAR and SYS offsets and the XBAR and SYS voltage offsets.";
+               XBAR and SYS offsets and the XBAR and SYS voltages.";
     assert_eq!(question.detail, all);
     assert_eq!(line(&m, Act::Reset), "reset -d GPU-a --experimental --json");
 
@@ -297,15 +297,15 @@ fn a_reset_says_what_it_does_with_the_offsets() {
     let zero = set(&card(0, "a"), "xbar_offset_mhz", "0");
     let plain = "This clears the locked clocks, the core and memory offsets and the power limit of this GPU.";
     assert_eq!(detail(&zero), plain);
-    let null = format!("{plain} XBAR and SYS offsets are not touched.");
+    let null = format!("{plain} XBAR and SYS settings are not touched.");
     assert_eq!(detail(&set(&zero, "xbar_offset_mhz", "null")), null);
     assert_eq!(detail(&gpu(0, "a")), null);
     let half = detail(&set(&card(0, "a"), "sys_offset_mhz", "null"));
     assert!(half.contains("The XBAR offset (+100 MHz) stays as it is."), "{half}");
-    assert!(half.ends_with("Other XBAR and SYS offsets are not touched either."), "{half}");
+    assert!(half.ends_with("Other XBAR and SYS settings are not touched either."), "{half}");
     let both = set(&card(0, "a"), "sys_offset_mhz", "-20");
     let both = set(&both, "sys_msvdd_offset_mv", "25");
-    let expected = "The XBAR offset (+100 MHz), SYS offset (-20 MHz) and SYS voltage offset \
+    let expected = "The XBAR offset (+100 MHz), SYS offset (-20 MHz) and SYS voltage \
                     (+25 mV) stay as they are. To clear them too,";
     assert!(detail(&both).contains(expected), "{}", detail(&both));
 }
@@ -320,7 +320,7 @@ fn an_experimental_reset_promises_only_what_can_be_read() {
     let (xv, sv) = (("xbar_msvdd_offset_mv", "null"), ("sys_msvdd_offset_mv", "null"));
     let (x, s) = (("xbar_offset_mhz", "null"), ("sys_offset_mhz", "null"));
     assert_eq!(detail(&[xv, sv]), format!("{common} and the XBAR and SYS offsets."));
-    let one = format!("{common}, the XBAR and SYS offsets and the SYS voltage offset.");
+    let one = format!("{common}, the XBAR and SYS offsets and the SYS voltage.");
     assert_eq!(detail(&[xv]), one);
     let expected = format!(
         "{common} and the SYS offset. nvoc cannot read the XBAR offset and may not be able to \
@@ -364,6 +364,11 @@ fn a_reset_does_what_its_question_said_or_nothing() {
 
 /// Runs `act` with this answer of nvoc.
 fn run(m: &mut Monitor, act: Act, name: &str, ok: bool, results: &str) {
+    run_on(m, act, name, ok, results, [&card(0, "a"), &card(1, "b")]);
+}
+
+/// `after` is what the GPUs report then.
+pub fn run_on(m: &mut Monitor, act: Act, name: &str, ok: bool, results: &str, after: [&str; 2]) {
     let change = m.change(act).unwrap();
     let stage = Stage::new(name);
     stage.expect(&change.args(false).join(" "));
@@ -373,10 +378,10 @@ fn run(m: &mut Monitor, act: Act, name: &str, ok: bool, results: &str) {
     stage.answer(&doc, "", i32::from(!ok));
     m.begin(act, &change.target, at(2)).unwrap();
     m.finish(stage.run(&change));
-    m.record(info(&[&card(0, "a"), &card(1, "b")]), poll(3));
+    m.record(info(&after), poll(3));
 }
 
-fn lines(m: &Monitor) -> Vec<String> {
+pub fn lines(m: &Monitor) -> Vec<String> {
     newest(m).lines.into_iter().map(|l| l.text).collect()
 }
 
@@ -459,7 +464,7 @@ fn only_an_experimental_reset_settles_an_experimental_doubt() {
         {"setting":"xbar_msvdd","status":"applied","requested_mv":0},{"setting":"sys_offset","status":"applied"}"#;
     run(&mut m, Act::Reset, "doubt-all", true, &format!("{group},{ordinary}"));
     assert_eq!((told(&m).1.as_str(), unsure(&m)), ("0: A was reset", false));
-    assert_eq!(lines(&m)[1], "XBAR voltage offset: reset to 0 mV");
+    assert_eq!(lines(&m)[1], "XBAR voltage: reset to 0 mV");
     // Its edit is done as well.
     assert!(!m.can_discard());
     // Part of it failed.
@@ -485,7 +490,7 @@ fn a_voltage_that_nvoc_does_not_reset_is_mentioned() {
         run(&mut m, Act::Apply, &format!("volts-doubt-{name}"), false, &doubt);
         m.record(info(&[&set(&card(0, "a"), "xbar_msvdd_offset_mv", volts)]), poll(4));
         run(&mut m, Act::Reset, &format!("volts-{name}"), true, results);
-        let line = "XBAR voltage offset: not reset by nvoc".to_owned();
+        let line = "XBAR voltage: not reset by nvoc".to_owned();
         assert_eq!(lines(&m).len(), if left { 8 } else { 7 });
         assert_eq!(lines(&m).contains(&line), left, "{name}");
         let title = if left { "Only a part of 0: A was reset" } else { "0: A was reset" };
@@ -535,7 +540,7 @@ fn a_preview_is_out_of_date_after_switching_off() {
     assert!(preview.stale && preview.message.title.starts_with("Out of date"));
 }
 
-fn shelve(m: &mut Monitor, settings: Values) {
+pub fn shelve(m: &mut Monitor, settings: Values) {
     let name = Name::new("Quiet").unwrap();
     m.shelve(&target("a"), Ok(vec![Profile { name: name.clone(), settings }]));
     m.pick(&name);
@@ -548,6 +553,8 @@ const BOTH: Values = Values {
     clock_lock: Some(Clocks { min_mhz: 200, max_mhz: 2800 }),
     xbar_offset_mhz: Some(100),
     sys_offset_mhz: Some(20),
+    xbar_voltage_mv: None,
+    sys_voltage_mv: None,
 };
 
 #[test]
@@ -596,14 +603,14 @@ fn loading_a_profile_with_the_offsets() {
         Hint::Plain(text) => text,
         other => panic!("{other:?}"),
     };
-    let short = "Not shown, since Experimental OC is off: XBAR offset, SYS offset.";
+    let short = "Not compared, since Experimental OC is off: XBAR offset, SYS offset.";
     assert_eq!(hint(&m).short, short);
 
     let mut m = with(false, &[&card(0, "a")]);
     shelve(&mut m, BOTH);
     assert_eq!(
         hint(&m).short,
-        "Differs in: core offset, clock lock. Not shown: XBAR offset, SYS offset."
+        "Differs in: core offset, clock lock. Not compared: XBAR offset, SYS offset."
     );
     m.load();
     assert_eq!(settings(&m), Some(Settings { xbar_mhz: None, sys_mhz: None, ..sent }));
@@ -621,7 +628,7 @@ fn loading_a_profile_with_the_offsets() {
     assert_eq!(settings(&m), Some(Settings { sys_mhz: None, ..sent }));
     let detail = told(&m).2;
     assert!(
-        detail.contains("Left out, since nvoc cannot read it on this GPU: SYS offset."),
+        detail.contains("Left out, since nvoc cannot change it on this GPU: SYS offset."),
         "{detail}"
     );
     assert_ne!(m.profile_hint(), Hint::Match("The controls show this profile.".into()));
@@ -637,7 +644,7 @@ fn a_profile_that_fills_in_nothing_cannot_be_loaded() {
     for (mut m, why) in [
         (with(false, &[&card(0, "a")]), "Experimental OC is off"),
         (lacking, "this nvoc lacks support"),
-        (with(true, &[&unread]), "nvoc cannot read it on this GPU"),
+        (with(true, &[&unread]), "nvoc cannot change it on this GPU"),
     ] {
         m.edit(Field::Core, "160");
         shelve(&mut m, only);

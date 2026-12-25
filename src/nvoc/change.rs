@@ -31,13 +31,19 @@ pub struct Settings {
     pub memory_mhz: Option<i32>,
     pub power_percent: Option<u32>,
     pub xbar_mhz: Option<i32>,
+    pub xbar_mv: Option<i32>,
     pub sys_mhz: Option<i32>,
+    pub sys_mv: Option<i32>,
 }
 
 impl Settings {
     /// Whether nvoc needs its experimental interface for this.
     pub fn is_experimental(&self) -> bool {
-        self.xbar_mhz.is_some() || self.sys_mhz.is_some()
+        self.xbar_mhz.is_some() || self.sys_mhz.is_some() || self.has_voltage()
+    }
+
+    pub fn has_voltage(&self) -> bool {
+        self.xbar_mv.is_some() || self.sys_mv.is_some()
     }
 }
 
@@ -123,7 +129,9 @@ impl Change {
                     s.memory_mhz.map(|v| format!("--memory-offset={v}")),
                     s.power_percent.map(|v| format!("--power={v}")),
                     s.xbar_mhz.map(|v| format!("--xbar-offset={v}")),
+                    s.xbar_mv.map(|v| format!("--xbar-msvdd-offset={v}")),
                     s.sys_mhz.map(|v| format!("--sys-offset={v}")),
+                    s.sys_mv.map(|v| format!("--sys-msvdd-offset={v}")),
                 ]
                 .into_iter()
                 .flatten(),
@@ -145,7 +153,9 @@ impl Change {
                 s.memory_mhz.map(|v| (Setting::MemOffset, Sent::Offset(v))),
                 s.power_percent.map(|v| (Setting::PowerLimit, Sent::Percent(v))),
                 s.xbar_mhz.map(|v| (Setting::XbarOffset, Sent::Offset(v))),
+                s.xbar_mv.map(|v| (Setting::XbarMsvdd, Sent::Millivolts(v))),
                 s.sys_mhz.map(|v| (Setting::SysOffset, Sent::Offset(v))),
+                s.sys_mv.map(|v| (Setting::SysMsvdd, Sent::Millivolts(v))),
             ]
             .into_iter()
             .flatten()
@@ -247,7 +257,7 @@ pub enum Fate {
     /// It failed, but the GPU may have changed.
     Doubtful(String),
     Skipped,
-    /// A voltage that nvoc does not list, because it cannot write it on this card.
+    /// A voltage that nvoc leaves out of a reset, because it cannot write it on this card.
     Unlisted,
     /// nvoc said nothing usable about it.
     Unreported,
@@ -358,7 +368,12 @@ impl Document {
         if gpu.results.is_empty() && others.is_empty() {
             return refused(self.ok, gpu.error, gpu.error_kind);
         }
-        let fate = |setting, sent| fate(&gpu.results, self.dry_run, setting, sent);
+        let reset = matches!(change.action, Action::Reset { .. });
+        let listed = |setting| gpu.results.iter().any(|r| r.setting == setting);
+        let fate = |setting, sent| match setting {
+            Setting::XbarMsvdd | Setting::SysMsvdd if reset && !listed(setting) => Fate::Unlisted,
+            _ => fate(&gpu.results, self.dry_run, setting, sent),
+        };
         let mut settings: Vec<_> = change
             .sent()
             .into_iter()
@@ -390,10 +405,7 @@ fn refused(ok: bool, error: Option<String>, kind: Option<ErrorKind>) -> Outcome 
 const DOUBT: &str = "the offsets may have been written";
 
 fn fate(results: &[SettingEntry], dry_run: bool, setting: Setting, sent: Sent) -> Fate {
-    let mut found = results.iter().filter(|r| r.setting == setting).peekable();
-    if found.peek().is_none() && matches!(setting, Setting::XbarMsvdd | Setting::SysMsvdd) {
-        return Fate::Unlisted;
-    }
+    let mut found = results.iter().filter(|r| r.setting == setting);
     let (Some(entry), None) = (found.next(), found.next()) else { return Fate::Unreported };
     if !entry.is_about(sent) {
         return Fate::Unreported;

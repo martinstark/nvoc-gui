@@ -44,7 +44,7 @@ fn hint(m: &Monitor, field: Field) -> Hint {
         Field::MinClock | Field::MaxClock => Row::Clocks,
         _ => Row::Slider(field),
     };
-    m.hint(row, m.slider(field).map(|t| t.value))
+    m.hint(row, m.slider(field).map(|t| t.value as i64))
 }
 
 fn problem(m: &Monitor, field: Field) -> String {
@@ -61,6 +61,8 @@ const NONE: Settings = Settings {
     power_percent: None,
     xbar_mhz: None,
     sys_mhz: None,
+    xbar_mv: None,
+    sys_mv: None,
 };
 
 #[test]
@@ -283,6 +285,8 @@ fn steps_stop_at_the_limits() {
     assert_eq!(m.text(Field::Core), "1000");
     m.edit(Field::Core, "9999");
     m.step(Field::Core, true);
+    assert_eq!(m.text(Field::Core), "9999");
+    m.step(Field::Core, false);
     assert_eq!(m.text(Field::Core), "1000");
     m.edit(Field::Core, "x");
     m.step(Field::Core, true);

@@ -104,8 +104,13 @@ fn a_profile_holds_only_what_was_saved() {
 #[test]
 fn a_profile_can_hold_experimental_offsets() {
     let dir = Dir::new("experimental");
-    let settings =
-        Values { xbar_offset_mhz: Some(100), sys_offset_mhz: Some(-20), ..Values::default() };
+    let settings = Values {
+        xbar_offset_mhz: Some(100),
+        xbar_voltage_mv: Some(-10),
+        sys_offset_mhz: Some(-20),
+        sys_voltage_mv: Some(0),
+        ..Values::default()
+    };
     let both = Profile { name: name("Both"), settings };
     dir.store().change(&gpu("a"), &Edit::Save(profile("Quiet", -50))).unwrap();
     dir.store().change(&gpu("a"), &Edit::Save(both.clone())).unwrap();
@@ -113,7 +118,7 @@ fn a_profile_can_hold_experimental_offsets() {
         serde_json::from_slice(&fs::read(dir.path("GPU-a.json")).unwrap()).unwrap();
     let expected = r#"{"schema":1,"profiles":[
         {"name":"Quiet","settings":{"core_offset_mhz":-50}},
-        {"name":"Both","settings":{"xbar_offset_mhz":100,"sys_offset_mhz":-20}}]}"#;
+        {"name":"Both","settings":{"xbar_offset_mhz":100,"xbar_voltage_mv":-10,"sys_offset_mhz":-20,"sys_voltage_mv":0}}]}"#;
     assert_eq!(json, serde_json::from_str::<serde_json::Value>(expected).unwrap());
     assert_eq!(dir.store().list(&gpu("a")), Ok(vec![profile("Quiet", -50), both]));
 }

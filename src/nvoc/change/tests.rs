@@ -11,6 +11,8 @@ const ALL: Settings = Settings {
     power_percent: Some(90),
     xbar_mhz: None,
     sys_mhz: None,
+    xbar_mv: None,
+    sys_mv: None,
 };
 const RESET: Action = Action::Reset { experimental: false };
 const FULL_RESET: Action = Action::Reset { experimental: true };
@@ -82,6 +84,13 @@ fn only_experimental_values_need_the_experimental_interface() {
     assert_eq!(line(apply(xbar), false), "-d UUID --experimental --xbar-offset=-110 --json");
     let sys = Settings { sys_mhz: Some(0), ..Settings::default() };
     assert_eq!(line(apply(sys), false), "-d UUID --experimental --sys-offset=0 --json");
+    let volts = Settings { sys_mv: Some(-5), ..Settings::default() };
+    assert_eq!(line(apply(volts), false), "-d UUID --experimental --sys-msvdd-offset=-5 --json");
+    let every = Settings { xbar_mv: Some(10), sys_mv: Some(0), xbar_mhz: Some(1), ..volts };
+    assert_eq!(
+        line(apply(every), false),
+        "-d UUID --experimental --xbar-offset=1 --xbar-msvdd-offset=10 --sys-msvdd-offset=0 --json"
+    );
     let all = Settings { xbar_mhz: Some(100), sys_mhz: Some(-20), ..ALL };
     assert_eq!(
         line(apply(all), true),
@@ -95,6 +104,7 @@ fn only_experimental_values_need_the_experimental_interface() {
         (RESET, false),
         (Action::Apply(xbar), true),
         (Action::Apply(sys), true),
+        (Action::Apply(volts), true),
         (FULL_RESET, true),
     ] {
         assert_eq!(action.is_experimental(), expected, "{action:?}");
@@ -142,6 +152,22 @@ fn an_experimental_reset_covers_the_voltages_that_nvoc_lists() {
 }
 
 #[test]
+fn an_applied_voltage_must_be_reported() {
+    let both = apply(Settings { xbar_mv: Some(0), sys_mv: Some(-5), ..Settings::default() });
+    let result = |name: &str, mv| {
+        format!(r#"{{"setting":"{name}_msvdd","status":"applied","requested_mv":{mv}}}"#)
+    };
+    let judged = |results: &[String]| {
+        let end = ending(&both, &document(true, &gpu(UUID, &results.join(","))), "", 0);
+        fates(end.outcome)
+    };
+    let done = || Fate::Applied { watts: None };
+    assert_eq!(judged(&[result("sys", -5), result("xbar", 0)]), [done(), done()]);
+    assert_eq!(judged(&[result("sys", -5)]), [done(), Fate::Unreported]);
+    assert_eq!(judged(&[result("xbar", 0), result("sys", 5)]), [done(), Fate::Unreported]);
+}
+
+#[test]
 fn a_failure_that_may_have_changed_something_is_not_a_plain_one() {
     let doubt = "SET outcome uncertain: x, the offsets may have been written";
     let xbar = apply(Settings { xbar_mhz: Some(110), ..Settings::default() });
@@ -181,7 +207,13 @@ fn a_real_nvoc_takes_the_arguments() {
         Client::new(std::env::var_os("NVOC_GUI_TEST_NVOC").unwrap(), Duration::from_secs(10));
     let info = client.info().unwrap();
     let target = Target::new(info.gpus[0].uuid.as_deref().unwrap()).unwrap();
-    let all = Settings { xbar_mhz: Some(20), sys_mhz: Some(0), ..ALL };
+    let all = Settings {
+        xbar_mhz: Some(20),
+        xbar_mv: Some(5),
+        sys_mhz: Some(0),
+        sys_mv: Some(-5),
+        ..ALL
+    };
     for action in [Action::Apply(ALL), RESET, Action::Apply(all), FULL_RESET] {
         let change = Change { target: target.clone(), action };
         let Ending { outcome, warnings } = client.preview(&Preview(change.clone())).unwrap();

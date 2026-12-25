@@ -28,9 +28,12 @@ const RECHECK: Duration = Duration::from_secs(30);
 /// `info.gpu_clock_lock`, only add a detail, and some builds never have them.
 const WRITING: [&str; 2] = ["apply.json", "reset.json"];
 
-/// Features needed for the XBAR and SYS offsets.
+/// Features needed for XBAR and SYS.
 const EXPERIMENTAL: [&str; 3] =
     ["experimental.json", "experimental.offsets", "info.experimental_ranges"];
+
+/// Needed for their voltages as well.
+const VOLTAGES: &str = "info.msvdd_ranges";
 
 /// Stands in for a name nvoc does not give.
 const NAMELESS: &str = "Unknown GPU";
