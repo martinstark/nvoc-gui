@@ -57,12 +57,6 @@ NVML can't read locked clocks back, so nvoc-gui shows what nvoc last applied. It
 
 > **Warning:** A high core offset may only be stable with its clock lock.
 
-## Limitations
-
-- No fan control
-- No XBAR/SYS offsets, use `nvoc --experimental`. Reset leaves them as they are
-- Does not apply profiles on boot, use the [systemd service](https://github.com/martinstark/nvoc#apply-on-boot-systemd) from nvoc
-
 ## Development
 
 ```bash
