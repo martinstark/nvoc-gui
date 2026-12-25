@@ -27,7 +27,7 @@ cargo build --release
 sudo cp target/release/nvoc-gui /usr/local/bin/
 
 # Optional: don't ask for the password again for 5 minutes
-sudo cp packaging/io.github.martinstark.nvoc-gui.policy /usr/share/polkit-1/actions/
+sudo cp packaging/nvoc-gui.policy /usr/share/polkit-1/actions/
 ```
 
 The optional policy lets nvoc-gui run any nvoc command as root during those 5 minutes, until you close it.

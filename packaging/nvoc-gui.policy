@@ -6,7 +6,7 @@
   <vendor>nvoc-gui</vendor>
   <vendor_url>https://github.com/martinstark/nvoc-gui</vendor_url>
   <!-- Applies to every `pkexec /usr/bin/nvoc`, not only to those from the GUI. -->
-  <action id="io.github.martinstark.nvoc-gui.run-nvoc">
+  <action id="nvoc-gui.run-nvoc">
     <description>Change GPU settings with nvoc</description>
     <message>Authentication is required to change GPU clocks and power limits with nvoc</message>
     <icon_name>nvoc-gui</icon_name>
