@@ -2,7 +2,7 @@
 
 use std::{fmt, time::Duration};
 
-use super::{GpuId, Monitor, Reading, State, Support, WINDOW, can_write};
+use super::{GpuId, Monitor, Reading, Row, State, Support, WINDOW, can_write};
 use crate::nvoc::{ClockLock, Error, Gpu};
 
 /// Readings that get a chart.
@@ -132,7 +132,8 @@ fn offset(label: &'static str, mhz: Option<i32>) -> Setting {
     Setting { label, value: Value::new(number, "MHz"), note: "from stock".into() }
 }
 
-fn settings(gpu: Option<&Gpu>) -> [Setting; 4] {
+/// In the order of `Row::ALL`.
+fn settings(gpu: Option<&Gpu>) -> [Setting; Row::ALL.len()] {
     let lock = match gpu.and_then(|g| g.gpu_clock_lock.as_ref()) {
         Some(ClockLock::Locked { min_mhz, max_mhz }) => {
             Value::new(Some(format!("{min_mhz}–{max_mhz}")), "MHz")
@@ -154,6 +155,8 @@ fn settings(gpu: Option<&Gpu>) -> [Setting; 4] {
             value: lock,
             note: Brief::new("last applied", "last applied by nvoc"),
         },
+        offset("XBAR offset", gpu.and_then(|g| g.xbar_offset_mhz)),
+        offset("SYS offset", gpu.and_then(|g| g.sys_offset_mhz)),
     ]
 }
 
@@ -244,8 +247,9 @@ impl Monitor {
         format!("{label}: {value}. Chart of the last {} seconds.", WINDOW.as_secs())
     }
 
-    pub fn settings(&self) -> [Setting; 4] {
-        settings(self.gpu())
+    /// The rows with what is set now.
+    pub fn settings(&self) -> impl Iterator<Item = (Row, Setting)> {
+        self.rows().iter().copied().zip(settings(self.gpu()))
     }
 
     /// Why there are no current readings.

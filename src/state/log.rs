@@ -138,10 +138,10 @@ impl Monitor {
     }
 
     /// After a full reset, the state of the GPU is known again.
-    pub(super) fn settle_unsure(&mut self, reset: &GpuId) {
+    pub(super) fn settle_unsure(&mut self, reset: &GpuId, experimental: bool) {
         for item in self.log.items.iter_mut().filter(|i| i.gpu.as_ref() == Some(reset)) {
             if let What::Done(done) = &mut item.what {
-                done.settle();
+                done.settle(experimental);
             }
         }
     }

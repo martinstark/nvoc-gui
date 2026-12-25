@@ -341,7 +341,7 @@ fn a_setting_nvoc_left_out_keeps_its_edit() {
     let mut m = edited();
     write(&mut m, Act::Apply, &stage);
     read(&mut m, &at_values("-120", "1000", "517"));
-    assert_eq!(told(&m), (Severity::Error, "Only a part was applied to 0: A".into()));
+    assert_eq!(told(&m), (Severity::Error, "Only a part is known to be applied to 0: A".into()));
     assert_eq!(lines(&m)[1], "Memory offset: +2000 MHz, not known whether it was applied");
     assert_eq!(settings(&m).unwrap().memory_mhz, Some(2000));
 }

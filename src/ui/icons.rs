@@ -18,6 +18,8 @@ impl AssetSource for Icons {
             "icons/minus.svg" => include_bytes!("../../assets/icons/minus.svg"),
             "icons/plus.svg" => include_bytes!("../../assets/icons/plus.svg"),
             "icons/settings.svg" => include_bytes!("../../assets/icons/settings.svg"),
+            "icons/square.svg" => include_bytes!("../../assets/icons/square.svg"),
+            "icons/square-check.svg" => include_bytes!("../../assets/icons/square-check.svg"),
             "icons/triangle-alert.svg" => include_bytes!("../../assets/icons/triangle-alert.svg"),
             _ => return Ok(None),
         };

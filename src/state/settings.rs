@@ -1,9 +1,9 @@
 //! What to say about the settings of the app. They change nothing else here.
 
-use super::{Message, Monitor, Severity, log::What, text::sentence};
+use super::{Monitor, Severity, experimental::NAME, text::sentence};
 use crate::{
     files::Error,
-    settings::{Trouble, UiScale},
+    settings::{Edit, Trouble, UiScale},
 };
 
 impl Monitor {
@@ -13,8 +13,8 @@ impl Monitor {
             Trouble::File(error) => (
                 "The settings cannot be read",
                 format!(
-                    "{} The file is left as it is, so the UI scale starts at {usual}, and a new one \
-                     is not saved.",
+                    "{} The file is left as it is, so the UI scale starts at {usual}, {NAME} is \
+                     off, and changes are not saved.",
                     sentence(&error.to_string()),
                 ),
             ),
@@ -26,17 +26,24 @@ impl Monitor {
                 ),
             ),
         };
-        self.post_app(title, detail);
+        self.post_app(Severity::Warning, title, detail);
     }
 
-    pub fn scale_unsaved(&mut self, scale: UiScale, error: &Error) {
+    pub fn settings_unsaved(&mut self, edit: Edit, error: &Error) {
+        let on = |on| if on { "on" } else { "off" };
+        let (what, now) = match (edit.scale, edit.experimental) {
+            (Some(scale), None) => ("The UI scale was", format!("It stays at {scale}")),
+            (None, Some(now)) => {
+                ("The setting for Experimental OC was", format!("It stays {}", on(now)))
+            }
+            (Some(scale), Some(now)) => (
+                "The settings were",
+                format!("The UI scale stays at {scale} and {NAME} stays {}", on(now)),
+            ),
+            (None, None) => return,
+        };
         let why = sentence(&error.to_string());
-        let detail = format!("{why} It stays at {scale} only until this window is closed.");
-        self.post_app("The UI scale was not saved", detail);
-    }
-
-    fn post_app(&mut self, title: &str, detail: String) {
-        let message = Message::new(Severity::Warning, title, detail);
-        self.post(None, String::new(), What::App(message));
+        let detail = format!("{why} {now} only until this window is closed.");
+        self.post_app(Severity::Warning, &format!("{what} not saved"), detail);
     }
 }

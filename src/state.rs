@@ -1,4 +1,5 @@
 mod edit;
+mod experimental;
 mod history;
 mod log;
 mod profiles;
@@ -11,6 +12,7 @@ use std::{collections::HashMap, time::Duration};
 use crate::nvoc::{Capabilities, Error, Gpu, Info, Target};
 use edit::Edits;
 pub use edit::{Field, Hint, Row};
+pub use experimental::{NAME, Switch};
 pub use history::{History, Poll, Scale, WINDOW};
 pub use log::Entry;
 use log::{Log, Outage};
@@ -25,6 +27,10 @@ const RECHECK: Duration = Duration::from_secs(30);
 /// Features needed to change settings. Others, like `info.offset_ranges` and
 /// `info.gpu_clock_lock`, only add a detail, and some builds never have them.
 const WRITING: [&str; 2] = ["apply.json", "reset.json"];
+
+/// Features needed for the XBAR and SYS offsets.
+const EXPERIMENTAL: [&str; 3] =
+    ["experimental.json", "experimental.offsets", "info.experimental_ranges"];
 
 /// Stands in for a name nvoc does not give.
 const NAMELESS: &str = "Unknown GPU";
@@ -188,6 +194,10 @@ pub struct Monitor {
     ready: bool,
     outage: Option<Outage>,
     log: Log,
+    /// Whether the experimental offsets are wanted.
+    experimental: bool,
+    /// Whether it was said that this nvoc does not have them.
+    lack_told: bool,
 }
 
 impl Monitor {
@@ -261,6 +271,7 @@ impl Monitor {
             Err(Error::Usage(_)) => Support::Old,
             Err(e) => Support::Failed(e),
         };
+        self.tell_lack();
     }
 
     pub fn select(&mut self, id: GpuId) {

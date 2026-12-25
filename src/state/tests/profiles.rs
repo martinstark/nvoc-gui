@@ -12,6 +12,8 @@ const EMPTY: Values = Values {
     memory_offset_mhz: None,
     power_limit_percent: None,
     clock_lock: None,
+    xbar_offset_mhz: None,
+    sys_offset_mhz: None,
 };
 
 const FULL: Values = Values {
@@ -19,6 +21,8 @@ const FULL: Values = Values {
     memory_offset_mhz: Some(2000),
     power_limit_percent: Some(90),
     clock_lock: Some(Clocks { min_mhz: 300, max_mhz: 2500 }),
+    xbar_offset_mhz: None,
+    sys_offset_mhz: None,
 };
 
 /// What the controls of `gpu` show without an edit.
@@ -27,6 +31,8 @@ const READ: Values = Values {
     memory_offset_mhz: Some(1000),
     power_limit_percent: Some(100),
     clock_lock: Some(Clocks { min_mhz: 200, max_mhz: 2860 }),
+    xbar_offset_mhz: None,
+    sys_offset_mhz: None,
 };
 
 fn target(letter: &str) -> Target {
@@ -89,6 +95,7 @@ fn loading_fills_in_the_controls_and_applies_nothing() {
         core_mhz: Some(-120),
         memory_mhz: Some(2000),
         power_percent: Some(90),
+        ..Settings::default()
     };
     assert_eq!(settings(&m), Some(expected));
     assert!(m.waiting(at(2)).is_none() && m.work.is_none());
@@ -106,6 +113,8 @@ const READ_SETTINGS: Settings = Settings {
     core_mhz: Some(150),
     memory_mhz: Some(1000),
     power_percent: Some(100),
+    xbar_mhz: None,
+    sys_mhz: None,
 };
 
 #[test]
@@ -203,7 +212,7 @@ fn what_was_not_applied_of_a_loaded_profile_stays() {
 }
 
 /// The settings that the window highlights, and those that it shows as wrong.
-fn marked(m: &Monitor) -> [Vec<Row>; 2] {
+pub fn marked(m: &Monitor) -> [Vec<Row>; 2] {
     let hint = |row| match row {
         Row::Slider(field) => m.hint(row, m.slider(field).map(|t| t.value)),
         Row::Clocks => m.hint(row, None),
@@ -214,7 +223,7 @@ fn marked(m: &Monitor) -> [Vec<Row>; 2] {
 
 /// These settings are highlighted, none is wrong, and Apply would send exactly these.
 fn assert_unapplied(m: &Monitor, rows: &[Row]) {
-    let [core, memory, power, clocks] = Row::ALL;
+    let [core, memory, power, clocks, ..] = Row::ALL;
     assert!(m.can(Act::Apply));
     let sent = settings(m).unwrap();
     let sent = [
@@ -229,7 +238,7 @@ fn assert_unapplied(m: &Monitor, rows: &[Row]) {
 
 #[test]
 fn a_setting_is_highlighted_as_long_as_apply_would_send_it() {
-    let [core, memory, power, clocks] = Row::ALL;
+    let [core, memory, power, clocks, ..] = Row::ALL;
     let mut m = with(READ);
     assert_eq!(marked(&m), [vec![], vec![]]);
     // The hints below the clocks also change with the core offset.
@@ -249,7 +258,7 @@ fn a_setting_is_highlighted_as_long_as_apply_would_send_it() {
     assert_eq!(marked(&m), [vec![], vec![]]);
     // The same values as now, but Apply sends them.
     m.load();
-    let all = Row::ALL.to_vec();
+    let all = m.rows().to_vec();
     assert_unapplied(&m, &all);
     // While nvoc is at it, and after a write that did nothing.
     let Some(Press::Start(meant)) = m.press(Act::Apply) else { panic!() };

@@ -9,7 +9,11 @@ const ALL: Settings = Settings {
     core_mhz: Some(-150),
     memory_mhz: Some(-20),
     power_percent: Some(90),
+    xbar_mhz: None,
+    sys_mhz: None,
 };
+const RESET: Action = Action::Reset { experimental: false };
+const FULL_RESET: Action = Action::Reset { experimental: true };
 
 fn change(action: Action) -> Change {
     Change { target: Target::new(UUID).unwrap(), action }
@@ -67,8 +71,106 @@ fn builds_exact_arguments() {
     assert_eq!(line(core(0), false), "-d UUID --offset=0 --json");
     let memory = Settings { memory_mhz: Some(6000), ..Settings::default() };
     assert_eq!(line(apply(memory), false), "-d UUID --memory-offset=6000 --json");
-    assert_eq!(line(change(Action::Reset), false), "reset -d UUID --json");
-    assert_eq!(line(change(Action::Reset), true), "reset -d UUID --dry-run --json");
+    assert_eq!(line(change(RESET), false), "reset -d UUID --json");
+    assert_eq!(line(change(RESET), true), "reset -d UUID --dry-run --json");
+}
+
+#[test]
+fn only_experimental_values_need_the_experimental_interface() {
+    let line = |c: Change, dry_run| c.args(dry_run).join(" ").replace(UUID, "UUID");
+    let xbar = Settings { xbar_mhz: Some(-110), ..Settings::default() };
+    assert_eq!(line(apply(xbar), false), "-d UUID --experimental --xbar-offset=-110 --json");
+    let sys = Settings { sys_mhz: Some(0), ..Settings::default() };
+    assert_eq!(line(apply(sys), false), "-d UUID --experimental --sys-offset=0 --json");
+    let all = Settings { xbar_mhz: Some(100), sys_mhz: Some(-20), ..ALL };
+    assert_eq!(
+        line(apply(all), true),
+        "-d UUID --experimental --clocks=200,2860 --offset=-150 --memory-offset=-20 --power=90 \
+         --xbar-offset=100 --sys-offset=-20 --dry-run --json"
+    );
+    assert_eq!(line(change(FULL_RESET), false), "reset -d UUID --experimental --json");
+    for (action, expected) in [
+        (Action::Apply(ALL), false),
+        (Action::Apply(Settings::default()), false),
+        (RESET, false),
+        (Action::Apply(xbar), true),
+        (Action::Apply(sys), true),
+        (FULL_RESET, true),
+    ] {
+        assert_eq!(action.is_experimental(), expected, "{action:?}");
+        let line = line(change(action), false);
+        let mentioned = ["experimental", "xbar", "sys"].iter().any(|word| line.contains(word));
+        assert_eq!(mentioned, expected, "{line}");
+    }
+}
+
+const ORDINARY: &str = r#"{"setting":"gpu_offset","status":"applied","requested_mhz":0},
+    {"setting":"gpu_clocks","status":"applied"},{"setting":"mem_clocks","status":"applied"},
+    {"setting":"mem_offset","status":"applied","requested_mhz":0},
+    {"setting":"power_limit","status":"applied","requested_percent":100}"#;
+
+#[test]
+fn an_experimental_reset_covers_the_voltages_that_nvoc_lists() {
+    let xbar = r#"{"setting":"xbar_offset","status":"applied","requested_mhz":0}"#;
+    let sys = r#"{"setting":"sys_offset","status":"applied","requested_mhz":0}"#;
+    let volts = |name: &str, mv| {
+        format!(r#"{{"setting":"{name}_msvdd","status":"applied","requested_mv":{mv}}}"#)
+    };
+    let told = |action, group: &[&str]| -> Vec<_> {
+        let results = [group, &[ORDINARY]].concat().join(",");
+        let end = ending(&change(action), &document(true, &gpu(UUID, &results)), "", 0);
+        let Outcome::Reported { settings, .. } = end.outcome else { panic!() };
+        settings.into_iter().map(|s| (s.setting, s.fate == Fate::Applied { watts: None })).collect()
+    };
+    let (vx, vs) = (volts("xbar", 0), volts("sys", 0));
+    let all = told(FULL_RESET, &[xbar, &vx, sys, &vs]);
+    let group = [Setting::XbarOffset, Setting::XbarMsvdd, Setting::SysOffset, Setting::SysMsvdd];
+    assert_eq!((all.len(), all.iter().all(|s| s.1)), (9, true));
+    assert_eq!(all[..4], group.map(|s| (s, true)));
+    let few = told(FULL_RESET, &[sys, xbar]);
+    assert_eq!((few.len(), few[..7].iter().all(|s| s.1)), (9, true));
+    assert_eq!(few[..2], [(Setting::SysOffset, true), (Setting::XbarOffset, true)]);
+    assert_eq!(few[7..], [(Setting::XbarMsvdd, false), (Setting::SysMsvdd, false)]);
+    let results = [xbar, sys, ORDINARY].join(",");
+    let end = ending(&change(FULL_RESET), &document(true, &gpu(UUID, &results)), "", 0);
+    assert_eq!(fates(end.outcome)[7..], [Fate::Unlisted, Fate::Unlisted]);
+    // An offset must be there, and a voltage must be the right one.
+    assert_eq!(told(FULL_RESET, &[sys, &vx, &vs]).last(), Some(&(Setting::XbarOffset, false)));
+    let wrong = told(FULL_RESET, &[xbar, &volts("xbar", 5), sys]);
+    assert_eq!(wrong[1], (Setting::XbarMsvdd, false));
+    assert_eq!(told(RESET, &[]).len(), 5);
+}
+
+#[test]
+fn a_failure_that_may_have_changed_something_is_not_a_plain_one() {
+    let doubt = "SET outcome uncertain: x, the offsets may have been written";
+    let xbar = apply(Settings { xbar_mhz: Some(110), ..Settings::default() });
+    let result = |status: &str, error: &str| {
+        format!(
+            r#"{{"setting":"xbar_offset","status":"{status}","requested_mhz":110,"error":"{error}"}}"#
+        )
+    };
+    let judged = |dry_run, error: &str| {
+        let doc = document(false, &gpu(UUID, &result("failed", error)));
+        let doc = doc.replace(r#""dry_run":false"#, &format!(r#""dry_run":{dry_run}"#));
+        let end = judge(&xbar, dry_run, &doc, "", 1);
+        // The reason is in the result.
+        assert!(matches!(&end.outcome, Outcome::Reported { problem: None, .. }), "{end:?}");
+        fates(end.outcome)
+    };
+    assert_eq!(judged(false, doubt), [Fate::Doubtful(doubt.into())]);
+    assert_eq!(judged(true, doubt), [Fate::Failed(doubt.into())]);
+    for plain in ["the offsets may have been written off", "xbar offset: outside driver range"] {
+        assert_eq!(judged(false, plain), [Fate::Failed(plain.into())]);
+    }
+    // Everything was written, and then something else went wrong.
+    let entry = format!(
+        r#"{{"index":0,"uuid":"{UUID}","results":[{}],"error":"cannot close","error_kind":"driver"}}"#,
+        result("applied", "")
+    );
+    let end = ending(&xbar, &document(false, &entry), "", 1);
+    let Outcome::Reported { settings, problem } = end.outcome else { panic!() };
+    assert_eq!((settings.len(), problem.as_deref()), (1, Some("cannot close")));
 }
 
 /// Reads and previews only.
@@ -79,7 +181,8 @@ fn a_real_nvoc_takes_the_arguments() {
         Client::new(std::env::var_os("NVOC_GUI_TEST_NVOC").unwrap(), Duration::from_secs(10));
     let info = client.info().unwrap();
     let target = Target::new(info.gpus[0].uuid.as_deref().unwrap()).unwrap();
-    for action in [Action::Apply(ALL), Action::Reset] {
+    let all = Settings { xbar_mhz: Some(20), sys_mhz: Some(0), ..ALL };
+    for action in [Action::Apply(ALL), RESET, Action::Apply(all), FULL_RESET] {
         let change = Change { target: target.clone(), action };
         let Ending { outcome, warnings } = client.preview(&Preview(change.clone())).unwrap();
         assert_eq!(warnings, [""; 0]);
@@ -159,7 +262,7 @@ fn settings_keep_the_order_of_nvoc() {
     // What nvoc says about something else does not count.
     let fans = r#"{"setting":"fans","status":"applied"}"#;
     let order = |results: &[&str]| -> Vec<_> {
-        told(&change(Action::Reset), results).into_iter().map(|(setting, _)| setting).collect()
+        told(&change(RESET), results).into_iter().map(|(setting, _)| setting).collect()
     };
     let rest = [Setting::MemClocks, Setting::MemOffset, Setting::PowerLimit];
     let new = [&[Setting::GpuOffset, Setting::GpuClocks], &rest[..]].concat();
@@ -182,7 +285,7 @@ fn a_reset_covers_five_settings() {
     let results = r#"{"setting":"gpu_clocks","status":"applied"},{"setting":"mem_clocks","status":"failed","error":"x"},
         {"setting":"gpu_offset","status":"applied","requested_mhz":0},{"setting":"mem_offset","status":"applied","requested_mhz":0},
         {"setting":"power_limit","status":"applied","requested_percent":100,"actual_w":575}"#;
-    let end = ending(&change(Action::Reset), &document(false, &gpu(UUID, results)), "", 1);
+    let end = ending(&change(RESET), &document(false, &gpu(UUID, results)), "", 1);
     let applied = |watts| Fate::Applied { watts };
     let expected = [
         applied(None),

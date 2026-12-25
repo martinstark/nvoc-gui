@@ -268,7 +268,7 @@ impl App {
                         .disabled(!ready || self.names.is_empty()),
                 ),
             )
-            .child(Button::new("load").label("Load").disabled(!picked).on_click(cx.listener(
+            .child(Button::new("load").label("Load").disabled(!self.monitor.can_load()).on_click(cx.listener(
                 |this, _, window, cx| {
                     this.monitor.load();
                     this.changed(window, cx);

@@ -13,14 +13,35 @@ pub enum Field {
     Power,
     MinClock,
     MaxClock,
+    Xbar,
+    Sys,
 }
+
+/// The fields that are only there with the experimental ones switched on.
+pub(super) const EXPERIMENTAL: [Field; 2] = [Field::Xbar, Field::Sys];
 
 /// The two halves of the clock lock.
 const CLOCKS: [Field; 2] = [Field::MinClock, Field::MaxClock];
 
 impl Field {
-    pub const ALL: [Self; 5] =
-        [Self::Core, Self::Memory, Self::Power, Self::MinClock, Self::MaxClock];
+    pub const ALL: [Self; 7] = [
+        Self::Core,
+        Self::Memory,
+        Self::Power,
+        Self::MinClock,
+        Self::MaxClock,
+        Self::Xbar,
+        Self::Sys,
+    ];
+
+    pub(super) fn is_experimental(self) -> bool {
+        EXPERIMENTAL.contains(&self)
+    }
+
+    /// nvoc writes an experimental offset only if it can read it and its limits.
+    pub(super) fn is_known(self, gpu: &Gpu) -> bool {
+        !self.is_experimental() || (self.current(gpu).is_some() && self.range(gpu).is_some())
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -29,7 +50,14 @@ impl Field {
             Self::Power => "Power limit",
             Self::MinClock => "Lowest core clock",
             Self::MaxClock => "Highest core clock",
+            Self::Xbar => "XBAR offset",
+            Self::Sys => "SYS offset",
         }
+    }
+
+    /// The label inside a sentence.
+    pub(super) fn name(self) -> String {
+        if self.is_experimental() { self.label().into() } else { self.label().to_lowercase() }
     }
 
     pub fn unit(self) -> &'static str {
@@ -45,6 +73,8 @@ impl Field {
         match (self, &gpu.gpu_clock_lock) {
             (Self::Core, _) => gpu.gpu_offset_mhz.map(i64::from),
             (Self::Memory, _) => gpu.mem_offset_mhz.map(i64::from),
+            (Self::Xbar, _) => gpu.xbar_offset_mhz.map(i64::from),
+            (Self::Sys, _) => gpu.sys_offset_mhz.map(i64::from),
             (Self::Power, _) => {
                 let same = PowerLimits::of(gpu).zip(whole(gpu.power_limit_w));
                 same.and_then(|(limits, watts)| limits.percent(watts))
@@ -62,6 +92,8 @@ impl Field {
         match self {
             Self::Core => range(gpu.gpu_offset_min_mhz, gpu.gpu_offset_max_mhz),
             Self::Memory => range(gpu.mem_offset_min_mhz, gpu.mem_offset_max_mhz),
+            Self::Xbar => range(gpu.xbar_offset_min_mhz, gpu.xbar_offset_max_mhz),
+            Self::Sys => range(gpu.sys_offset_min_mhz, gpu.sys_offset_max_mhz),
             Self::Power => PowerLimits::of(gpu).map(|l| l.range()),
             Self::MinClock | Self::MaxClock => None,
         }
@@ -71,15 +103,15 @@ impl Field {
     /// What nvoc's option can hold.
     fn possible(self) -> RangeInclusive<i64> {
         match self {
-            Self::Core | Self::Memory => i32::MIN.into()..=i32::MAX.into(),
-            _ => 0..=u32::MAX.into(),
+            Self::Core | Self::Memory | Self::Xbar | Self::Sys => i32::MIN.into()..=i32::MAX.into(),
+            Self::Power | Self::MinClock | Self::MaxClock => 0..=u32::MAX.into(),
         }
     }
 
     /// `value` with its unit, and for the power limit what it means in watts.
     fn show(self, value: i64, gpu: &Gpu) -> String {
         match self {
-            Self::Core | Self::Memory => format!("{} MHz", signed(value)),
+            Self::Core | Self::Memory | Self::Xbar | Self::Sys => format!("{} MHz", signed(value)),
             Self::Power => match PowerLimits::of(gpu) {
                 Some(limits) => format!("{value}% ({} W)", limits.watts(value)),
                 None => format!("{value}%"),
@@ -98,6 +130,9 @@ impl Field {
     }
 
     fn check(self, text: &str, gpu: &Gpu) -> Result<i64, String> {
+        if !self.is_known(gpu) {
+            return Err("nvoc cannot read this offset any more. Discard the change.".into());
+        }
         let value = parse(text)?;
         if let Some(range) = self.range(gpu) {
             let limits = self.show_range(gpu).unwrap_or_default();
@@ -201,11 +236,14 @@ pub enum Row {
 }
 
 impl Row {
-    pub const ALL: [Self; 4] = [
+    /// The experimental ones come last.
+    pub const ALL: [Self; 6] = [
         Self::Slider(Field::Core),
         Self::Slider(Field::Memory),
         Self::Slider(Field::Power),
         Self::Clocks,
+        Self::Slider(Field::Xbar),
+        Self::Slider(Field::Sys),
     ];
 }
 
@@ -256,6 +294,10 @@ impl Edits {
         self.0[field as usize] = Some(Edit { text, loaded: false });
     }
 
+    pub(super) fn has(&self, field: Field) -> bool {
+        self.get(field).is_some()
+    }
+
     pub(super) fn drop(&mut self, fields: &[Field]) {
         fields.iter().for_each(|&f| self.0[f as usize] = None);
     }
@@ -268,7 +310,7 @@ impl Edits {
     /// one even then: nvoc reports only what it applied last, and the driver may have lost that
     /// since. So is a loaded value, because the reading may change before Apply.
     pub(super) fn settle(&mut self, gpu: &Gpu) {
-        for field in [Field::Core, Field::Memory, Field::Power] {
+        for field in Field::ALL.into_iter().filter(|f| !CLOCKS.contains(f)) {
             let edit = &mut self.0[field as usize];
             *edit = edit.take().filter(|e| e.loaded || !same(&e.text, field.current(gpu)));
         }
@@ -320,6 +362,8 @@ impl Edits {
             core_mhz: self.value(Field::Core, gpu)?,
             memory_mhz: self.value(Field::Memory, gpu)?,
             power_percent: self.value(Field::Power, gpu)?,
+            xbar_mhz: self.value(Field::Xbar, gpu)?,
+            sys_mhz: self.value(Field::Sys, gpu)?,
         })
     }
 
@@ -330,25 +374,33 @@ impl Edits {
             Row::Clocks => self.clocks(gpu).is_err(),
         };
         Row::ALL.into_iter().find(wrong).map(|row| match row {
-            Row::Slider(field) => field.label().to_lowercase(),
+            Row::Slider(field) => field.name(),
             Row::Clocks => "clock lock".into(),
         })
     }
 
-    /// Whether a core offset is sent without a clock lock, which it may depend on.
-    pub(super) fn lacks_lock(&self) -> bool {
-        self.get(Field::Core).is_some() && CLOCKS.iter().all(|&f| self.get(f).is_none())
+    /// Whether a core offset or a higher experimental one is sent without a clock lock, which it may
+    /// depend on.
+    pub(super) fn lacks_lock(&self, gpu: &Gpu) -> bool {
+        let raised = |&f: &Field| {
+            let typed = self.get(f).and_then(|text| parse(text).ok());
+            typed.is_some_and(|v| v > f.current(gpu).unwrap_or_default())
+        };
+        (self.has(Field::Core) || EXPERIMENTAL.iter().any(raised))
+            && CLOCKS.iter().all(|&f| !self.has(f))
     }
 
     /// How many settings differ. The two clocks are one.
     pub(super) fn count(&self) -> usize {
-        let one = |f| usize::from(self.get(f).is_some());
-        let clocks = one(Field::MinClock).max(one(Field::MaxClock));
-        one(Field::Core) + one(Field::Memory) + one(Field::Power) + clocks
+        let changed = |row: &Row| match *row {
+            Row::Slider(field) => self.has(field),
+            Row::Clocks => CLOCKS.iter().any(|&f| self.has(f)),
+        };
+        Row::ALL.iter().filter(|row| changed(row)).count()
     }
 }
 
-/// Said when a core offset is sent without a clock lock.
+/// Said when an offset is sent without the clock lock it may depend on.
 fn unsent_lock(gpu: &Gpu) -> Brief {
     match &gpu.gpu_clock_lock {
         Some(ClockLock::Locked { min_mhz, max_mhz }) => Brief::new(
@@ -389,7 +441,7 @@ impl Monitor {
         let none = Edits::default();
         let edits = self.edits().unwrap_or(&none);
         let mut all = edits.clone();
-        for field in Field::ALL {
+        for field in Field::ALL.into_iter().filter(|&f| self.takes(f)) {
             let text = self.text(field);
             // Nothing is shown where nvoc reports nothing.
             if !blank(&text) {
@@ -407,9 +459,16 @@ impl Monitor {
         }
     }
 
+    /// Whether this field is there and can be changed on the selected GPU, unless everything is
+    /// blocked.
+    pub fn takes(&self, field: Field) -> bool {
+        (!field.is_experimental() || self.experimental())
+            && self.gpu().is_some_and(|gpu| field.is_known(gpu))
+    }
+
     /// Takes what was typed or picked. Refused while the controls are blocked.
     pub fn edit(&mut self, field: Field, text: &str) {
-        if self.blocked().is_some() {
+        if self.blocked().is_some() || !self.takes(field) {
             return;
         }
         let Some((gpu, target)) = self.gpu().cloned().zip(self.target()) else { return };
@@ -500,7 +559,7 @@ impl Monitor {
                         if again { "As last applied, will be sent again" } else { "Not applied" };
                     Hint::Pending(format!("{what}: {min} to {max} MHz").into())
                 }
-                Ok(None) if edits.lacks_lock() => Hint::Note(unsent_lock(gpu)),
+                Ok(None) if edits.lacks_lock(gpu) => Hint::Note(unsent_lock(gpu)),
                 Ok(None) => Hint::Plain("Only Reset can unlock the clocks again.".into()),
             },
             Row::Slider(field) => match edits.get(field).map(|text| field.check(text, gpu)) {
@@ -513,6 +572,9 @@ impl Monitor {
                     };
                     let value = field.show(slider.unwrap_or(value), gpu);
                     Hint::Pending(format!("{what}: {value}").into())
+                }
+                None if !field.is_known(gpu) => {
+                    Hint::Plain("nvoc cannot read this offset, so it cannot be changed.".into())
                 }
                 None => Hint::Plain(match field.show_range(gpu) {
                     Some(range) => range.into(),

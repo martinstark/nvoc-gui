@@ -20,7 +20,7 @@ use super::{
     scale::{dp, dp_px},
 };
 use crate::{
-    nvoc::{Ending, Target},
+    nvoc::Ending,
     state::{Act, Field, Hint, Job, Press, Question, Row, Setting},
 };
 
@@ -33,7 +33,11 @@ type Controls =
 impl App {
     pub(super) fn new_controls(window: &mut Window, cx: &mut Context<Self>) -> Controls {
         let mut subscriptions = vec![];
-        let sliders = [Field::Core, Field::Memory, Field::Power].map(|field| {
+        let sliders = Row::ALL.into_iter().filter_map(|row| match row {
+            Row::Slider(field) => Some(field),
+            Row::Clocks => None,
+        });
+        let sliders = sliders.map(|field| {
             let slider = cx.new(|_| SliderState::new());
             subscriptions.push(cx.subscribe_in(
                 &slider,
@@ -46,6 +50,7 @@ impl App {
             ));
             (field, slider)
         });
+        let sliders = sliders.collect();
         // Without limits and steps of its own, the input leaves every value to `state`.
         let inputs = Field::ALL.map(|field| {
             // Screen readers get no other name for the text inside a `NumberInput`.
@@ -55,6 +60,8 @@ impl App {
                 Field::Power => "Power",
                 Field::MinClock => "Min",
                 Field::MaxClock => "Max",
+                Field::Xbar => "XBAR",
+                Field::Sys => "SYS",
             };
             let input = cx.new(|cx| {
                 let mut input = InputState::new(window, cx).placeholder(empty);
@@ -81,7 +88,7 @@ impl App {
             ));
             (field, input)
         });
-        (sliders.into(), inputs.into(), subscriptions)
+        (sliders, inputs.into(), subscriptions)
     }
 
     fn edit(&mut self, field: Field, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -115,19 +122,23 @@ impl App {
 
     pub(super) fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
         match self.monitor.press(act) {
-            Some(Press::Start(target)) => self.start(act, &target, window, cx),
+            Some(Press::Start(target)) => {
+                let job = self.monitor.begin(act, &target, now());
+                self.start(job, window, cx);
+            }
             Some(Press::Ask(question)) => {
-                let target = question.target.clone();
+                let asked = question.clone();
                 Self::ask(question, "Reset", window, cx, move |app, window, cx| {
-                    app.start(Act::Reset, &target, window, cx);
+                    let job = app.monitor.begin_reset(&asked, now());
+                    app.start(job, window, cx);
                 });
             }
             None => {}
         }
     }
 
-    fn start(&mut self, act: Act, target: &Target, window: &mut Window, cx: &mut Context<Self>) {
-        match self.monitor.begin(act, target, now()) {
+    fn start(&mut self, job: Option<Job>, window: &mut Window, cx: &mut Context<Self>) {
+        match job {
             None => return,
             Some(Job::Preview(preview)) => {
                 let client = self.client.clone();
@@ -232,12 +243,11 @@ impl App {
     }
 
     pub(super) fn controls(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
-        let rows = Row::ALL.into_iter().zip(self.monitor.settings());
         v_flex()
             .gap_2()
             .px_3()
             .child(self.profiles(window, cx))
-            .children(rows.map(|(row, now)| self.row(row, now, window, cx)))
+            .children(self.monitor.settings().map(|(row, now)| self.row(row, now, window, cx)))
     }
 
     fn row(
@@ -248,7 +258,11 @@ impl App {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let theme = cx.theme();
-        let disabled = self.monitor.blocked().is_some();
+        let blocked = self.monitor.blocked().is_some();
+        let disabled = match row {
+            Row::Slider(field) => blocked || !self.monitor.takes(field),
+            Row::Clocks => blocked,
+        };
         let slider = match row {
             Row::Slider(field) => self.slider(field),
             Row::Clocks => None,

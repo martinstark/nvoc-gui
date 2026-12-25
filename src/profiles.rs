@@ -83,6 +83,10 @@ pub struct Values {
     pub power_limit_percent: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub clock_lock: Option<Clocks>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub xbar_offset_mhz: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sys_offset_mhz: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

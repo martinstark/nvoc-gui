@@ -7,15 +7,15 @@ use super::{
 use crate::{
     files::Error as FileError,
     nvoc::{Ending, Outcome},
-    settings::{Trouble, UiScale},
+    settings::{Edit, Trouble, UiScale},
 };
 
 fn denied() -> FileError {
     FileError::at(Path::new("/c/settings.json.tmp"), "Permission denied (os error 13)")
 }
 
-fn largest() -> UiScale {
-    UiScale::all().last().unwrap()
+fn largest() -> Edit {
+    Edit { scale: UiScale::all().last(), ..Edit::default() }
 }
 
 /// Everything but the messages.
@@ -29,7 +29,7 @@ fn rest(m: &mut Monitor) -> String {
 #[test]
 fn says_what_is_wrong_and_what_happens_without_a_gpu() {
     let mut m = Monitor::default();
-    m.scale_unsaved(largest(), &denied());
+    m.settings_unsaved(largest(), &denied());
     let report = newest(&m);
     assert_eq!(report.message.title, "The UI scale was not saved");
     let expected = "/c/settings.json.tmp: Permission denied (os error 13). \
@@ -38,16 +38,27 @@ fn says_what_is_wrong_and_what_happens_without_a_gpu() {
     assert_eq!(report.message.severity, Severity::Warning);
     assert!(m.news().unwrap().text.contains("Permission denied"));
 
+    m.settings_unsaved(Edit { experimental: Some(true), ..Edit::default() }, &denied());
+    let Message { title, detail, .. } = newest(&m).message;
+    assert_eq!(title, "The setting for Experimental OC was not saved");
+    assert!(detail.ends_with(". It stays on only until this window is closed."), "{detail}");
+    m.settings_unsaved(Edit { experimental: Some(false), ..largest() }, &denied());
+    let Message { title, detail, .. } = newest(&m).message;
+    assert_eq!(title, "The settings were not saved");
+    let expected = "The UI scale stays at 200% and Experimental OC stays off only until";
+    assert!(detail.contains(expected), "{detail}");
+
     m.settings_unread(&Trouble::File(FileError::at(Path::new("/c/settings.json"), "Broken")));
     let detail = newest(&m).message.detail;
     assert!(detail.starts_with("/c/settings.json: Broken. The file is left as it is"), "{detail}");
     assert!(detail.contains("100%") && detail.contains("not saved"), "{detail}");
+    assert!(detail.contains("Experimental OC is off"), "{detail}");
 
     m.settings_unread(&Trouble::Scale { path: "/c/settings.json".into(), percent: 125 });
     let detail = newest(&m).message.detail;
     assert!(detail.contains("/c/settings.json: 125% is not one of the steps"), "{detail}");
     assert!(detail.ends_with("The UI scale is 100%."), "{detail}");
-    assert!(!m.ready() && entries(&m).len() == 3);
+    assert!(!m.ready() && entries(&m).len() == 5);
 }
 
 #[test]
@@ -63,7 +74,7 @@ fn a_message_about_the_settings_changes_nothing_else() {
     for running in [false, true] {
         assert!(!running || m.begin(Act::Apply, &target, at(2)).is_some());
         let (before, change) = (rest(&mut m), m.summary());
-        m.scale_unsaved(largest(), &denied());
+        m.settings_unsaved(largest(), &denied());
         assert_eq!((rest(&mut m), m.summary()), (before, change));
     }
     // The write goes on, and its result comes on top.
@@ -78,7 +89,7 @@ fn a_message_about_the_settings_changes_nothing_else() {
 #[test]
 fn a_message_about_the_settings_is_no_message_of_a_gpu() {
     let mut m = ready(&[&gpu(0, "a")]);
-    m.scale_unsaved(largest(), &denied());
+    m.settings_unsaved(largest(), &denied());
     let before = entries(&m);
     // An outage and what follows from it stay separate.
     m.record(failed(), poll(3));

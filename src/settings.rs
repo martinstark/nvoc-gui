@@ -42,12 +42,40 @@ impl fmt::Display for UiScale {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Settings {
+    pub scale: UiScale,
+    /// Whether XBAR and SYS offsets can be changed.
+    pub experimental: bool,
+}
+
+/// What is to be saved. The rest stays as it is in the file, where another window may have
+/// changed it.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Edit {
+    pub scale: Option<UiScale>,
+    pub experimental: Option<bool>,
+}
+
+impl Edit {
+    /// Both, where `self` is the newer one.
+    pub fn over(self, older: Self) -> Self {
+        Self {
+            scale: self.scale.or(older.scale),
+            experimental: self.experimental.or(older.experimental),
+        }
+    }
+}
+
 /// Unknown fields are an error, so that a later version does not lose them.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Saved {
     schema: u64,
     ui_scale_percent: Option<i64>,
+    /// Missing while it is off, so that an older version can read the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    experimental_oc: Option<bool>,
 }
 
 impl Contents for Saved {
@@ -55,12 +83,12 @@ impl Contents for Saved {
     const NAME: &str = "settings file";
 }
 
-/// Why the file does not say how large everything should be.
+/// What is wrong with the file.
 #[derive(Debug, PartialEq)]
 pub enum Trouble {
     /// The file cannot be used, and is left as it is.
     File(Error),
-    /// Only the value is wrong. The next change replaces it.
+    /// Only this value is wrong. The next change of it replaces it.
     Scale { path: PathBuf, percent: i64 },
 }
 
@@ -76,22 +104,36 @@ impl Store {
         Self { path: config.map(|c| c.join("settings.json")) }
     }
 
-    pub fn load(&self) -> Result<UiScale, Trouble> {
-        let Some(path) = &self.path else { return Ok(UiScale::default()) };
-        let saved: Option<Saved> = files::read(path).map_err(Trouble::File)?;
-        match saved.and_then(|s| s.ui_scale_percent) {
-            None => Ok(UiScale::default()),
-            Some(percent) => {
-                UiScale::new(percent).ok_or_else(|| Trouble::Scale { path: path.clone(), percent })
-            }
-        }
+    /// What cannot be used is as if it was not there.
+    pub fn load(&self) -> (Settings, Option<Trouble>) {
+        let Some(path) = &self.path else { return Default::default() };
+        let saved: Option<Saved> = match files::read(path) {
+            Ok(saved) => saved,
+            Err(e) => return (Settings::default(), Some(Trouble::File(e))),
+        };
+        let Some(Saved { ui_scale_percent, experimental_oc, .. }) = saved else {
+            return Default::default();
+        };
+        let scale = ui_scale_percent.map(|percent| {
+            UiScale::new(percent).ok_or_else(|| Trouble::Scale { path: path.clone(), percent })
+        });
+        let (scale, trouble) = match scale.transpose() {
+            Ok(scale) => (scale.unwrap_or_default(), None),
+            Err(trouble) => (UiScale::default(), Some(trouble)),
+        };
+        (Settings { scale, experimental: experimental_oc.unwrap_or_default() }, trouble)
     }
 
-    pub fn save(&self, scale: UiScale) -> Result<(), Error> {
+    pub fn save(&self, edit: Edit) -> Result<(), Error> {
         let path = self.path.as_deref().ok_or(Error::NoHome)?;
-        // Reads the file only to find out whether it may be replaced.
-        files::change(path, |_: Option<Saved>| {
-            Ok(Saved { schema: Saved::SCHEMA, ui_scale_percent: Some(scale.0) })
+        files::change(path, |saved: Option<Saved>| {
+            let (scale, experimental) =
+                saved.map(|s| (s.ui_scale_percent, s.experimental_oc)).unwrap_or_default();
+            Ok(Saved {
+                schema: Saved::SCHEMA,
+                ui_scale_percent: edit.scale.map(|s| s.0).or(scale),
+                experimental_oc: edit.experimental.or(experimental).filter(|&on| on),
+            })
         })
     }
 }

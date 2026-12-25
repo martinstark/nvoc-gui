@@ -35,7 +35,7 @@ pub fn ready(gpus: &[&str]) -> Monitor {
 pub fn settings(m: &Monitor) -> Option<Settings> {
     match m.change(Act::Apply)?.action {
         Action::Apply(settings) => Some(settings),
-        Action::Reset => panic!(),
+        Action::Reset { .. } => panic!(),
     }
 }
 
@@ -54,8 +54,14 @@ fn problem(m: &Monitor, field: Field) -> String {
     problem.full
 }
 
-const NONE: Settings =
-    Settings { clocks_mhz: None, core_mhz: None, memory_mhz: None, power_percent: None };
+const NONE: Settings = Settings {
+    clocks_mhz: None,
+    core_mhz: None,
+    memory_mhz: None,
+    power_percent: None,
+    xbar_mhz: None,
+    sys_mhz: None,
+};
 
 #[test]
 fn only_what_was_changed_is_sent() {
@@ -105,7 +111,7 @@ fn edits_are_marked_until_they_are_discarded() {
     assert_eq!(hint(&m, Field::MinClock), Hint::Pending("Not applied: 300 to 2000 MHz".into()));
     assert_eq!(m.summary(), "3 changes, not applied.");
     // The label stays at what nvoc reports.
-    assert_eq!(m.settings()[0].value.to_string(), "+150 MHz");
+    assert_eq!(now(&m)[0].value.to_string(), "+150 MHz");
     m.discard();
     assert_eq!((m.can_discard(), m.text(Field::Core).as_str()), (false, "150"));
 }

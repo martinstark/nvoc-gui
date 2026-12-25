@@ -119,7 +119,7 @@ impl App {
         let shelf = Self::new_shelf(&mut _subscriptions, window, cx);
         Self::ask_before_closing(window, cx);
         let mut app = Self {
-            monitor: Monitor::default(),
+            monitor: Monitor::new(settings.experimental),
             picker_focus: picker.focus_handle(cx),
             picker,
             choices: vec![],

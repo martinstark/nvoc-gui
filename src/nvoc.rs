@@ -55,6 +55,14 @@ pub struct Gpu {
     pub power_min_w: Option<f64>,
     pub power_default_w: Option<f64>,
     pub power_max_w: Option<f64>,
+    pub xbar_offset_mhz: Option<i32>,
+    pub xbar_offset_min_mhz: Option<i32>,
+    pub xbar_offset_max_mhz: Option<i32>,
+    pub sys_offset_mhz: Option<i32>,
+    pub sys_offset_min_mhz: Option<i32>,
+    pub sys_offset_max_mhz: Option<i32>,
+    pub xbar_msvdd_offset_mv: Option<i32>,
+    pub sys_msvdd_offset_mv: Option<i32>,
     /// Set instead of the readings when nvoc could not read this GPU.
     pub error: Option<String>,
 }

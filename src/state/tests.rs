@@ -1,6 +1,7 @@
 use super::*;
 
 mod edit;
+mod experimental;
 mod log;
 mod profiles;
 mod settings;
@@ -62,6 +63,11 @@ fn title(m: &Monitor) -> Option<String> {
 
 fn status(m: &Monitor, now: u64) -> String {
     m.status(at(now)).map(|s| s.text).unwrap_or_default()
+}
+
+/// The settings as the window lists them.
+fn now(m: &Monitor) -> Vec<Setting> {
+    m.settings().map(|(_, setting)| setting).collect()
 }
 
 fn today() -> jiff::civil::Date {
@@ -278,7 +284,7 @@ fn an_old_reading_is_never_current() {
     for reading in [failed(), Err(Error::TimedOut(at(5)))] {
         let m = monitor([info(&[A]), reading]);
         assert_eq!(clock(&m), "n/a");
-        assert!(m.settings().iter().all(|s| s.value.number == "n/a"));
+        assert!(now(&m).iter().all(|s| s.value.number == "n/a"));
         assert!(m.has_readings());
         assert!(status(&m, 4).contains(". Last reading 3 s ago. "), "{}", status(&m, 4));
     }
@@ -415,7 +421,7 @@ fn driver_is_as_current_as_the_readings() {
 fn screen_readers_get_values_with_their_names() {
     let m = monitor([info(&[DISTINCT]), info(&[DISTINCT])]);
     assert_eq!(m.spoken(Metric::Temperature), "Temperature: 43 °C. Chart of the last 120 seconds.");
-    let settings = m.settings().map(|s| s.spoken());
+    let settings = now(&m).iter().map(Setting::spoken).collect::<Vec<_>>();
     assert_eq!(
         settings,
         [
@@ -426,21 +432,21 @@ fn screen_readers_get_values_with_their_names() {
         ]
     );
     // The window has less room for them.
-    let shown = m.settings().map(|s| s.summary().short);
+    let shown = now(&m).iter().map(|s| s.summary().short).collect::<Vec<_>>();
     assert_eq!(shown[3], "209–2610 MHz, last applied");
     assert_eq!(shown[..3], ["-50 MHz, from stock", "+1006 MHz, from stock", "607 W"]);
     let empty = monitor([info(&[A])]);
     assert_eq!(empty.spoken(Metric::Power), "Power draw: n/a. Chart of the last 120 seconds.");
-    assert_eq!(empty.settings()[2].spoken(), "Power limit: n/a");
+    assert_eq!(now(&empty)[2].spoken(), "Power limit: n/a");
 }
 
 #[test]
 fn settings_have_a_state_for_zero_unlocked_and_unknown() {
-    let zero = monitor([info(&[r#"{"index":0,"gpu_offset_mhz":0}"#])]).settings();
+    let zero = now(&monitor([info(&[r#"{"index":0,"gpu_offset_mhz":0}"#])]));
     assert_eq!(zero[0].value.to_string(), "0 MHz");
     let lock = |state: &str| {
         let gpu = format!(r#"{{"index":0,"gpu_clock_lock":{state}}}"#);
-        monitor([info(&[&gpu])]).settings()[3].spoken()
+        now(&monitor([info(&[&gpu])]))[3].spoken()
     };
     let unlocked = lock(r#"{"state":"unlocked","min_mhz":null,"max_mhz":null}"#);
     assert_eq!(unlocked, "Clock lock: Unlocked, last applied by nvoc");

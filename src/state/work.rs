@@ -5,11 +5,12 @@ use std::time::Duration;
 use super::{
     GpuId, Message, Monitor, Severity, State, Support,
     edit::{Field, signed},
+    experimental::NAME,
     log::What,
     text::sentence,
 };
 use crate::nvoc::{
-    Action, Change, ClockLock, Ending, Error, ErrorKind, Fate, Fated, Outcome, Preview, Sent,
+    Action, Change, ClockLock, Ending, Error, ErrorKind, Fate, Fated, Gpu, Outcome, Preview, Sent,
     Setting, Settings, Target,
 };
 
@@ -67,6 +68,8 @@ struct About {
     name: String,
     /// Settings for which nvoc reports no limits.
     unlimited: Vec<Setting>,
+    /// The voltage offsets that were not 0 before.
+    volts: Vec<Setting>,
 }
 
 #[derive(Debug)]
@@ -98,7 +101,11 @@ pub(super) struct Done {
 }
 
 impl Done {
-    fn new(about: About, ending: Ending, read: bool) -> Self {
+    fn new(about: About, mut ending: Ending, read: bool) -> Self {
+        // A voltage that nvoc cannot write only matters if there was one.
+        if let Outcome::Reported { settings, .. } = &mut ending.outcome {
+            settings.retain(|s| s.fate != Fate::Unlisted || about.volts.contains(&s.setting));
+        }
         Self { about, ending, read, stale: false, settled: false }
     }
 
@@ -117,18 +124,18 @@ impl Done {
 
     /// Whether nobody knows what a write did to the GPU.
     pub(super) fn unsure(&self) -> bool {
-        let unreported = |s: &Fated| s.fate == Fate::Unreported;
         !self.settled
             && self.about.act != Act::Preview
             && match &self.ending.outcome {
                 Outcome::Unknown(_) => true,
-                Outcome::Reported { settings, .. } => settings.iter().any(unreported),
+                Outcome::Reported { settings, .. } => settings.iter().any(is_unsure),
                 _ => false,
             }
     }
 
-    pub(super) fn settle(&mut self) {
-        self.settled = true;
+    /// After a full reset. The ordinary one leaves the experimental offsets alone.
+    pub(super) fn settle(&mut self, experimental: bool) {
+        self.settled |= experimental || !self.about.change.action.is_experimental();
     }
 
     /// Whether every setting is known to be reset.
@@ -138,6 +145,11 @@ impl Done {
             && matches!(&self.ending.outcome, Outcome::Reported { settings, problem: None }
                 if !settings.is_empty() && settings.iter().all(applied))
     }
+}
+
+/// Whether nobody knows what became of it.
+fn is_unsure(fated: &Fated) -> bool {
+    matches!(fated.fate, Fate::Unreported | Fate::Doubtful(_))
 }
 
 /// One setting in a report.
@@ -178,6 +190,8 @@ pub struct Question {
     pub target: Target,
     pub title: String,
     pub detail: String,
+    /// Whether a reset that it is about also clears the experimental offsets.
+    pub experimental: bool,
 }
 
 impl Monitor {
@@ -223,13 +237,18 @@ impl Monitor {
         }
         let (gpu, target) = (self.gpu()?, self.target()?);
         let action = match act {
-            Act::Reset => self.supports("reset.json").then_some(Action::Reset)?,
+            Act::Reset => {
+                let experimental = self.experimental();
+                self.supports("reset.json").then_some(Action::Reset { experimental })?
+            }
             Act::Preview | Act::Apply => {
                 let edits = self.edits().filter(|e| !e.is_empty() && self.blocked().is_none())?;
                 Action::Apply(edits.settings(gpu).ok()?)
             }
         };
-        Some(Change { target, action })
+        // There are no such edits while it is off, but nothing may depend on that.
+        let allowed = self.experimental() || !action.is_experimental();
+        allowed.then_some(Change { target, action })
     }
 
     /// A reset always asks first, also when it is tried again: there may be new edits by then.
@@ -238,6 +257,12 @@ impl Monitor {
             Act::Reset => self.reset_question().map(Press::Ask),
             Act::Preview | Act::Apply => self.change(act).map(|c| Press::Start(c.target)),
         }
+    }
+
+    /// After a yes to the question about a reset. Starts exactly what that said, or nothing.
+    pub fn begin_reset(&mut self, asked: &Question, now: Duration) -> Option<Job> {
+        (asked.experimental == self.experimental())
+            .then(|| self.begin(Act::Reset, &asked.target, now))?
     }
 
     /// Starts a preview or write of the GPU it was meant for, unless there is one already. The
@@ -254,9 +279,19 @@ impl Monitor {
                 (Setting::GpuOffset, Field::Core),
                 (Setting::MemOffset, Field::Memory),
                 (Setting::PowerLimit, Field::Power),
+                (Setting::XbarOffset, Field::Xbar),
+                (Setting::SysOffset, Field::Sys),
             ]
             .into_iter()
             .filter(|(_, field)| field.range(gpu).is_none())
+            .map(|(setting, _)| setting)
+            .collect(),
+            volts: [
+                (Setting::XbarMsvdd, gpu.xbar_msvdd_offset_mv),
+                (Setting::SysMsvdd, gpu.sys_msvdd_offset_mv),
+            ]
+            .into_iter()
+            .filter(|(_, value)| value.is_some_and(|v| v != 0))
             .map(|(setting, _)| setting)
             .collect(),
         };
@@ -303,7 +338,7 @@ impl Monitor {
     fn post_done(&mut self, done: Done) {
         let id = GpuId::Uuid(done.about.change.target.uuid().into());
         if done.is_full_reset() {
-            self.settle_unsure(&id);
+            self.settle_unsure(&id, done.about.change.action.is_experimental());
         }
         self.post(Some(id), done.about.name.clone(), What::Done(done));
     }
@@ -325,6 +360,7 @@ impl Monitor {
             detail: "Closing the window cancels an open password prompt. Once the password was \
                      accepted, it does not stop nvoc, but you will not see the result."
                 .into(),
+            experimental: false,
         })
     }
 
@@ -362,7 +398,7 @@ impl Monitor {
             n => format!("{n} changes, not applied."),
         };
         match gpu.gpu_clock_lock {
-            _ if !edits.lacks_lock() => changes,
+            _ if !edits.lacks_lock(gpu) => changes,
             Some(ClockLock::Locked { .. }) => format!("{changes} The clock lock is not sent."),
             _ => format!("{changes} No clock lock is sent."),
         }
@@ -374,7 +410,8 @@ impl Monitor {
     }
 
     pub fn reset_question(&self) -> Option<Question> {
-        let Change { target, .. } = self.change(Act::Reset)?;
+        let Change { target, action } = self.change(Act::Reset)?;
+        let experimental = action.is_experimental();
         let edits = if self.edits().is_some_and(|e| !e.is_empty()) {
             " Your changes that are not applied are dropped for each setting that nvoc reports as \
              reset."
@@ -383,12 +420,85 @@ impl Monitor {
         };
         Some(Question {
             title: format!("Reset {}?", self.current()?.label()),
-            detail: format!(
-                "This clears every setting of this GPU: the locked clocks, both offsets and the \
-                 power limit. Experimental offsets are not touched.{edits}"
-            ),
+            detail: if experimental {
+                format!("{}{edits}", cleared(self.gpu()?))
+            } else {
+                let how = match self.lacks_experimental() {
+                    true => "update nvoc".into(),
+                    false => format!("switch on {NAME}"),
+                };
+                format!(
+                    "This clears the locked clocks, the core and memory offsets and the power \
+                     limit of this GPU.{}{edits}",
+                    kept(self.gpu()?, &how)
+                )
+            },
             target,
+            experimental,
         })
+    }
+}
+
+/// "XBAR", "SYS" or both, for those that have what `of` reads.
+fn domains(gpu: &Gpu, of: [fn(&Gpu) -> Option<i32>; 2], there: bool) -> Option<&'static str> {
+    match of.map(|read| read(gpu).is_some() == there) {
+        [true, true] => Some("XBAR and SYS"),
+        [true, false] => Some("XBAR"),
+        [false, true] => Some("SYS"),
+        [false, false] => None,
+    }
+}
+
+const OFFSETS: [fn(&Gpu) -> Option<i32>; 2] = [|g| g.xbar_offset_mhz, |g| g.sys_offset_mhz];
+const VOLTS: [fn(&Gpu) -> Option<i32>; 2] = [|g| g.xbar_msvdd_offset_mv, |g| g.sys_msvdd_offset_mv];
+
+/// What an experimental reset does, as far as the reading tells.
+fn cleared(gpu: &Gpu) -> String {
+    let plural = |domains: &str| if domains.contains("and") { "s" } else { "" };
+    let mut all: Vec<String> =
+        ["the locked clocks", "the core and memory offsets", "the power limit"]
+            .map(Into::into)
+            .into();
+    let offsets = domains(gpu, OFFSETS, true).map(|d| format!("the {d} offset{}", plural(d)));
+    let volts = domains(gpu, VOLTS, true).map(|d| format!("the {d} voltage offset{}", plural(d)));
+    all.extend(offsets.into_iter().chain(volts));
+    let last = all.pop().unwrap_or_default();
+    let unread = domains(gpu, OFFSETS, false).map(|d| {
+        let it = if d.contains("and") { "them" } else { "it" };
+        format!(
+            " nvoc cannot read the {d} offset{} and may not be able to clear {it}. For an ordinary \
+             reset, switch off {NAME}.",
+            plural(d)
+        )
+    });
+    format!("This clears {} and {last}.{}", all.join(", "), unread.unwrap_or_default())
+}
+
+/// The experimental offsets that an ordinary reset leaves set. `how` they can be cleared.
+fn kept(gpu: &Gpu, how: &str) -> String {
+    let set = [
+        ("XBAR offset", gpu.xbar_offset_mhz, "MHz"),
+        ("SYS offset", gpu.sys_offset_mhz, "MHz"),
+        ("XBAR voltage offset", gpu.xbar_msvdd_offset_mv, "mV"),
+        ("SYS voltage offset", gpu.sys_msvdd_offset_mv, "mV"),
+    ];
+    let set = set.into_iter().filter_map(|(name, value, unit)| {
+        let value = value.filter(|&v| v != 0)?;
+        Some(format!("{name} ({} {unit})", signed(value.into())))
+    });
+    let unread = domains(gpu, OFFSETS, false).is_some();
+    match &set.collect::<Vec<_>>()[..] {
+        [] if unread => " XBAR and SYS offsets are not touched.".into(),
+        [] => String::new(),
+        [one] => {
+            let other =
+                if unread { " Other XBAR and SYS offsets are not touched either." } else { "" };
+            format!(" The {one} stays as it is. To clear it too, {how}.{other}")
+        }
+        [rest @ .., last] => format!(
+            " The {} and {last} stay as they are. To clear them too, {how}.",
+            rest.join(", ")
+        ),
     }
 }
 
@@ -401,7 +511,9 @@ fn applied(outcome: &Outcome) -> Vec<Field> {
         Setting::GpuOffset => &[Field::Core],
         Setting::MemOffset => &[Field::Memory],
         Setting::PowerLimit => &[Field::Power],
-        Setting::MemClocks | Setting::Unknown => &[],
+        Setting::XbarOffset => &[Field::Xbar],
+        Setting::SysOffset => &[Field::Sys],
+        Setting::MemClocks | Setting::XbarMsvdd | Setting::SysMsvdd | Setting::Unknown => &[],
     })
     .copied()
     .collect()
@@ -522,6 +634,7 @@ fn reported(
     let act = about.act;
     let done = |s: &&Fated| matches!(s.fate, Fate::Applied { .. } | Fate::Preview { .. });
     let count = settings.iter().filter(done).count();
+    let doubt = settings.iter().any(is_unsure);
     let (severity, title) = match (act, count) {
         (_, n) if n == settings.len() && problem.is_some() => {
             (Severity::Warning, format!("{} ended with a problem on {label}", act.name()))
@@ -534,6 +647,15 @@ fn reported(
         }
         (Act::Apply, n) if n == settings.len() => {
             (Severity::Success, format!("Applied to {label}"))
+        }
+        (_, 0) if doubt => {
+            (Severity::Error, format!("It is not known what {} changed on {label}", act.name()))
+        }
+        (Act::Apply, _) if doubt => {
+            (Severity::Error, format!("Only a part is known to be applied to {label}"))
+        }
+        (Act::Reset, _) if doubt => {
+            (Severity::Error, format!("Only a part of {label} is known to be reset"))
         }
         (Act::Apply, 0) => (Severity::Error, format!("Nothing was applied to {label}")),
         (Act::Apply, _) => (Severity::Error, format!("Only a part was applied to {label}")),
@@ -553,12 +675,17 @@ fn line(about: &About, fated: &Fated) -> Line {
         Setting::GpuOffset => "Core offset",
         Setting::MemOffset => "Memory offset",
         Setting::PowerLimit => "Power limit",
+        Setting::XbarOffset => "XBAR offset",
+        Setting::SysOffset => "SYS offset",
+        Setting::XbarMsvdd => "XBAR voltage offset",
+        Setting::SysMsvdd => "SYS voltage offset",
         Setting::Unknown => "Unknown setting",
     };
     let asked = match fated.sent {
         Sent::Clocks(min, max) => format!("{min} to {max} MHz"),
         Sent::Offset(mhz) => format!("{} MHz", signed(mhz.into())),
         Sent::Percent(percent) => format!("{percent}%"),
+        Sent::Millivolts(mv) => format!("{} mV", signed(mv.into())),
         Sent::Default => "unlocked".into(),
     };
     // The watts are what the percentage became.
@@ -577,7 +704,10 @@ fn line(about: &About, fated: &Fated) -> Line {
             format!("{asked} would be sent. nvoc did not check it against the card's limits"),
         ),
         Fate::Preview { watts } => (Severity::Info, format!("would become {}", with(watts))),
-        Fate::Failed(error) => (Severity::Error, format!("{asked} failed: {error}")),
+        Fate::Failed(error) | Fate::Doubtful(error) => {
+            (Severity::Error, format!("{asked} failed: {error}"))
+        }
+        Fate::Unlisted => (Severity::Warning, "not reset by nvoc".into()),
         Fate::Skipped => (Severity::Warning, format!("{asked} skipped after the failure")),
         Fate::Unreported if act == Act::Preview => {
             (Severity::Warning, format!("{asked}, not mentioned by nvoc"))

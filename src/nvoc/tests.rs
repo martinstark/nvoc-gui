@@ -71,6 +71,14 @@ fn parses_every_reading() {
             power_min_w: Some(400.),
             power_default_w: Some(575.),
             power_max_w: Some(600.),
+            xbar_offset_mhz: Some(100),
+            xbar_offset_min_mhz: Some(-1000),
+            xbar_offset_max_mhz: Some(1000),
+            sys_offset_mhz: Some(0),
+            sys_offset_min_mhz: Some(-1000),
+            sys_offset_max_mhz: Some(1000),
+            xbar_msvdd_offset_mv: Some(0),
+            sys_msvdd_offset_mv: Some(0),
             error: None,
         }
     );

@@ -30,12 +30,33 @@ pub struct Settings {
     pub core_mhz: Option<i32>,
     pub memory_mhz: Option<i32>,
     pub power_percent: Option<u32>,
+    pub xbar_mhz: Option<i32>,
+    pub sys_mhz: Option<i32>,
+}
+
+impl Settings {
+    /// Whether nvoc needs its experimental interface for this.
+    pub fn is_experimental(&self) -> bool {
+        self.xbar_mhz.is_some() || self.sys_mhz.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
     Apply(Settings),
-    Reset,
+    Reset {
+        /// Also clears XBAR and SYS.
+        experimental: bool,
+    },
+}
+
+impl Action {
+    pub fn is_experimental(&self) -> bool {
+        match self {
+            Self::Apply(settings) => settings.is_experimental(),
+            Self::Reset { experimental } => *experimental,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +77,10 @@ pub enum Setting {
     GpuOffset,
     MemOffset,
     PowerLimit,
+    XbarOffset,
+    SysOffset,
+    XbarMsvdd,
+    SysMsvdd,
     #[serde(other)]
     Unknown,
 }
@@ -66,22 +91,39 @@ pub enum Sent {
     Clocks(u32, u32),
     Offset(i32),
     Percent(u32),
+    Millivolts(i32),
     /// A reset of a setting without a value.
     Default,
 }
+
+/// What an experimental reset clears as well.
+const EXPERIMENTAL: [(Setting, Sent); 4] = [
+    (Setting::XbarOffset, Sent::Offset(0)),
+    (Setting::XbarMsvdd, Sent::Millivolts(0)),
+    (Setting::SysOffset, Sent::Offset(0)),
+    (Setting::SysMsvdd, Sent::Millivolts(0)),
+];
 
 impl Change {
     /// Every value is part of its option, so a negative one is never taken for an option.
     pub fn args(&self, dry_run: bool) -> Vec<String> {
         let mut args = vec!["-d".into(), self.target.0.clone()];
+        if let Action::Reset { .. } = self.action {
+            args.insert(0, "reset".into());
+        }
+        if self.action.is_experimental() {
+            args.push("--experimental".into());
+        }
         match self.action {
-            Action::Reset => args.insert(0, "reset".into()),
+            Action::Reset { .. } => {}
             Action::Apply(s) => args.extend(
                 [
                     s.clocks_mhz.map(|(min, max)| format!("--clocks={min},{max}")),
                     s.core_mhz.map(|v| format!("--offset={v}")),
                     s.memory_mhz.map(|v| format!("--memory-offset={v}")),
                     s.power_percent.map(|v| format!("--power={v}")),
+                    s.xbar_mhz.map(|v| format!("--xbar-offset={v}")),
+                    s.sys_mhz.map(|v| format!("--sys-offset={v}")),
                 ]
                 .into_iter()
                 .flatten(),
@@ -102,17 +144,22 @@ impl Change {
                 s.core_mhz.map(|v| (Setting::GpuOffset, Sent::Offset(v))),
                 s.memory_mhz.map(|v| (Setting::MemOffset, Sent::Offset(v))),
                 s.power_percent.map(|v| (Setting::PowerLimit, Sent::Percent(v))),
+                s.xbar_mhz.map(|v| (Setting::XbarOffset, Sent::Offset(v))),
+                s.sys_mhz.map(|v| (Setting::SysOffset, Sent::Offset(v))),
             ]
             .into_iter()
             .flatten()
             .collect(),
-            Action::Reset => vec![
+            Action::Reset { experimental } => [
                 (Setting::GpuClocks, Sent::Default),
                 (Setting::MemClocks, Sent::Default),
                 (Setting::GpuOffset, Sent::Offset(0)),
                 (Setting::MemOffset, Sent::Offset(0)),
                 (Setting::PowerLimit, Sent::Percent(100)),
-            ],
+            ]
+            .into_iter()
+            .chain(experimental.then_some(EXPERIMENTAL).into_iter().flatten())
+            .collect(),
         }
     }
 }
@@ -163,6 +210,7 @@ struct SettingEntry {
     setting: Setting,
     status: Status,
     requested_mhz: Option<i64>,
+    requested_mv: Option<i64>,
     requested_percent: Option<i64>,
     requested_min_mhz: Option<i64>,
     requested_max_mhz: Option<i64>,
@@ -178,6 +226,7 @@ impl SettingEntry {
         match sent {
             Sent::Clocks(min, max) => same(clocks.0, min.into()) && same(clocks.1, max.into()),
             Sent::Offset(mhz) => same(self.requested_mhz, mhz.into()),
+            Sent::Millivolts(mv) => same(self.requested_mv, mv.into()),
             Sent::Percent(percent) => same(self.requested_percent, percent.into()),
             Sent::Default => clocks == (None, None),
         }
@@ -195,7 +244,11 @@ pub enum Fate {
         watts: Option<f64>,
     },
     Failed(String),
+    /// It failed, but the GPU may have changed.
+    Doubtful(String),
     Skipped,
+    /// A voltage that nvoc does not list, because it cannot write it on this card.
+    Unlisted,
     /// nvoc said nothing usable about it.
     Unreported,
 }
@@ -306,13 +359,15 @@ impl Document {
             return refused(self.ok, gpu.error, gpu.error_kind);
         }
         let fate = |setting, sent| fate(&gpu.results, self.dry_run, setting, sent);
-        let sent = change.sent().into_iter();
-        let mut settings: Vec<_> = sent
+        let mut settings: Vec<_> = change
+            .sent()
+            .into_iter()
             .map(|(setting, sent)| Fated { setting, sent, fate: fate(setting, sent) })
             .collect();
         let place = |s: &Fated| gpu.results.iter().position(|r| r.setting == s.setting);
         settings.sort_by_key(|s| place(s).unwrap_or(usize::MAX));
-        let explained = settings.iter().any(|s| matches!(s.fate, Fate::Failed(_)));
+        let explained =
+            settings.iter().any(|s| matches!(s.fate, Fate::Failed(_) | Fate::Doubtful(_)));
         let problem = if !others.is_empty() {
             Some("nvoc also reported on another GPU, which it was not asked to change".into())
         } else if let Some(error) = gpu.error.or(self.error) {
@@ -331,8 +386,14 @@ fn refused(ok: bool, error: Option<String>, kind: Option<ErrorKind>) -> Outcome 
     }
 }
 
+/// How nvoc ends an error if the GPU may have changed.
+const DOUBT: &str = "the offsets may have been written";
+
 fn fate(results: &[SettingEntry], dry_run: bool, setting: Setting, sent: Sent) -> Fate {
-    let mut found = results.iter().filter(|r| r.setting == setting);
+    let mut found = results.iter().filter(|r| r.setting == setting).peekable();
+    if found.peek().is_none() && matches!(setting, Setting::XbarMsvdd | Setting::SysMsvdd) {
+        return Fate::Unlisted;
+    }
     let (Some(entry), None) = (found.next(), found.next()) else { return Fate::Unreported };
     if !entry.is_about(sent) {
         return Fate::Unreported;
@@ -340,9 +401,11 @@ fn fate(results: &[SettingEntry], dry_run: bool, setting: Setting, sent: Sent) -
     match entry.status {
         Status::Applied if !dry_run => Fate::Applied { watts: entry.actual_w },
         Status::Preview if dry_run => Fate::Preview { watts: entry.actual_w },
-        Status::Failed => {
-            Fate::Failed(entry.error.clone().unwrap_or_else(|| "nvoc gave no reason".into()))
-        }
+        Status::Failed => match entry.error.clone() {
+            Some(error) if !dry_run && error.trim_end().ends_with(DOUBT) => Fate::Doubtful(error),
+            Some(error) => Fate::Failed(error),
+            None => Fate::Failed("nvoc gave no reason".into()),
+        },
         Status::Skipped => Fate::Skipped,
         Status::Applied | Status::Preview | Status::Unknown => Fate::Unreported,
     }
