@@ -135,6 +135,15 @@ impl Field {
         .filter(|r| !r.is_empty())
     }
 
+    /// The value without any tuning. The clocks have none, they are just not locked.
+    fn stock(self) -> Option<i64> {
+        match self {
+            Self::MinClock | Self::MaxClock => None,
+            Self::Power => Some(100),
+            _ => Some(0),
+        }
+    }
+
     /// What nvoc's option can hold.
     fn possible(self) -> RangeInclusive<i64> {
         match self {
@@ -307,6 +316,16 @@ pub enum Hint {
 pub struct Track {
     pub range: RangeInclusive<i64>,
     pub value: f64,
+    /// If it is in the range.
+    pub stock: Option<i64>,
+}
+
+impl Track {
+    /// Where the stock value stands, from 0 at the low end to 1 at the high one.
+    pub fn mark(&self) -> Option<f32> {
+        let from_low = |value: i64| (value - self.range.start()) as f32;
+        self.stock.map(|stock| from_low(stock) / from_low(*self.range.end()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -592,7 +611,8 @@ impl Monitor {
         let range = field.range(gpu).filter(|r| r.start() < r.end())?;
         let current = field.current(gpu)?;
         let value = number(&self.text(field), Some(current)).unwrap_or(current);
-        Some(Track { value: value.clamp(*range.start() as f64, *range.end() as f64), range })
+        let value = value.clamp(*range.start() as f64, *range.end() as f64);
+        Some(Track { value, stock: field.stock().filter(|v| range.contains(v)), range })
     }
 
     /// `slider` is where the slider stands, if there is one.

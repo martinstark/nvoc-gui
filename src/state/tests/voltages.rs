@@ -580,3 +580,43 @@ fn a_preview_of_a_voltage_goes_out_of_date() {
     preview(&mut m);
     assert!(m.set_experimental(false) && is_stale(&m));
 }
+
+#[test]
+fn sliders_mark_the_stock_value() {
+    let mut m = on();
+    let marks = |m: &Monitor| {
+        let sliders = m.rows().into_iter().filter_map(|row| match row {
+            Row::Slider(field) => Some((field, m.slider(field)?)),
+            Row::Clocks => None,
+        });
+        sliders.map(|(field, track)| (field, track.stock, track.mark())).collect::<Vec<_>>()
+    };
+    let expected = [
+        (Field::Core, Some(0), Some(0.5)),
+        (Field::Memory, Some(0), Some(0.25)),
+        // 100% of the range from 69 to 105%.
+        (Field::Power, Some(100), Some(31. / 36.)),
+        (Field::Xbar, Some(0), Some(0.5)),
+        (Field::XbarVolts, Some(0), Some(0.5)),
+        (Field::Sys, Some(0), Some(0.5)),
+        (Field::SysVolts, Some(0), Some(0.5)),
+    ];
+    assert_eq!(marks(&m), expected);
+    // Whatever the slider is at.
+    m.edit(Field::Core, "160");
+    m.edit(Field::Power, "80");
+    m.edit(Field::XbarVolts, "x");
+    assert_eq!(marks(&m), expected);
+}
+
+#[test]
+fn a_stock_value_outside_the_range_is_not_marked() {
+    let limits = |low: &str, high: &str| {
+        let gpu = set(&card(0, "a"), "xbar_msvdd_offset_min_mv", low);
+        let m = with(true, &[&set(&gpu, "xbar_msvdd_offset_max_mv", high)]);
+        m.slider(Field::XbarVolts).unwrap().mark()
+    };
+    assert_eq!([limits("-50", "-10"), limits("1", "50")], [None, None]);
+    assert_eq!([limits("-50", "0"), limits("0", "50")], [Some(1.), Some(0.)]);
+    assert_eq!(limits("-10", "30"), Some(0.25));
+}

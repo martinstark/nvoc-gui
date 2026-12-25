@@ -21,7 +21,7 @@ use super::{
 };
 use crate::{
     nvoc::Ending,
-    state::{Act, Field, Hint, Job, Press, Question, Row, Setting},
+    state::{Act, Field, Hint, Job, Press, Question, Row, Setting, Track},
 };
 
 /// How often to look whether a write has ended.
@@ -268,7 +268,8 @@ impl App {
             Row::Slider(field) => self.slider(field),
             Row::Clocks => None,
         };
-        let hint = self.monitor.hint(row, slider.map(|s| whole(s.read(cx).value().end())));
+        let at = slider.as_ref().map(|(_, slider)| whole(slider.read(cx).value().end()));
+        let hint = self.monitor.hint(row, at);
         let pending = matches!(hint, Hint::Pending(_));
         let edge = mark(&hint, cx).filter(|_| pending || matches!(hint, Hint::Problem(_)));
         let input = |field: Field| {
@@ -288,12 +289,16 @@ impl App {
             |unit| div().w(dp(UNIT)).text_sm().text_color(theme.muted_foreground).child(unit);
         let control = match row {
             Row::Slider(field) => {
-                let drawn = slider.map(|s| {
-                    let slider = Slider::new(s)
+                let drawn = slider.map(|(track, slider)| {
+                    let slider = Slider::new(slider)
                         .accessibility_label(field.label())
                         .when(pending, |this| this.bg(unapplied()));
                     // Unlike the input, the slider does not look disabled by itself.
-                    div().when(disabled, |this| this.opacity(0.5)).child(slider.disabled(disabled))
+                    div()
+                        .relative()
+                        .when(disabled, |this| this.opacity(0.5))
+                        .children(track.mark().map(|at| stock_mark(at, cx)))
+                        .child(slider.disabled(disabled))
                 });
                 let track = div().flex_1().mr_2().children(drawn);
                 h_flex()
@@ -325,9 +330,9 @@ impl App {
     }
 
     /// The slider of a field, if nvoc reports enough to draw one.
-    fn slider(&self, field: Field) -> Option<&Entity<SliderState>> {
-        self.monitor.slider(field)?;
-        self.sliders.iter().find(|(f, _)| *f == field).map(|(_, s)| s)
+    fn slider(&self, field: Field) -> Option<(Track, &Entity<SliderState>)> {
+        let slider = self.sliders.iter().find(|(f, _)| *f == field).map(|(_, s)| s);
+        self.monitor.slider(field).zip(slider)
     }
 
     /// Stays in place while the rest scrolls.
@@ -400,6 +405,19 @@ const TINT: f32 = 0.15;
 /// yellow, and has another meaning.
 fn unapplied() -> Hsla {
     amber_500()
+}
+
+/// Shows where the stock value is. Behind the slider, whose bar and thumb cover all but the ends.
+/// The slider puts the centre of its thumb at the same fraction of the same width.
+fn stock_mark(at: f32, cx: &gpui::App) -> Div {
+    let (width, height) = (2., 12.);
+    h_flex()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .left(relative(at))
+        .ml(-dp(width / 2.))
+        .child(div().w(dp(width)).h(dp(height)).bg(cx.theme().muted_foreground))
 }
 
 /// The colour of the dot in front of a hint, if it has one.

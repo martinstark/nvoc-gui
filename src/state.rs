@@ -11,7 +11,7 @@ use std::{collections::HashMap, time::Duration};
 
 use crate::nvoc::{Capabilities, Error, Gpu, Info, Target};
 use edit::Edits;
-pub use edit::{Field, Hint, Row};
+pub use edit::{Field, Hint, Row, Track};
 pub use experimental::{NAME, Switch};
 pub use history::{History, Poll, Scale, WINDOW};
 pub use log::Entry;

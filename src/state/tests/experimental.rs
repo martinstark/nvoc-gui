@@ -118,7 +118,7 @@ fn switched_on_there_are_two_more_offsets() {
     assert_eq!(hint(&m, Field::Sys), Hint::Plain("-500 to +500 MHz".into()));
     assert_eq!(
         m.slider(Field::Xbar),
-        Some(crate::state::edit::Track { range: -1000..=1000, value: 100. })
+        Some(Track { range: -1000..=1000, value: 100., stock: Some(0) })
     );
 
     m.step(Field::Xbar, true);
