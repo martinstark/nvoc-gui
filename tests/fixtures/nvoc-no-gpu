@@ -1,0 +1,8 @@
+#!/bin/sh
+# A driver without a GPU.
+case "$*" in
+"info -d all --json") echo "error[device]: no devices selected" >&2; exit 1 ;;
+"list --json") echo "[]" ;;
+"capabilities --json") echo '{"schema":1,"version":"0.4.0","features":["apply.json","info.gpu_clock_lock","info.offset_ranges","reset.json"]}' ;;
+*) echo "unexpected arguments: $*" >&2; exit 64 ;;
+esac

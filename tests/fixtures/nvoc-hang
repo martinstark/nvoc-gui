@@ -1,0 +1,6 @@
+#!/bin/sh
+# Hangs. Writes its process id next to the path it was started by.
+case "$*" in
+"info -d all --json" | "capabilities --json") echo "$$" >"$0.pid"; exec sleep 60 ;;
+*) echo "unexpected arguments: $*" >&2; exit 64 ;;
+esac

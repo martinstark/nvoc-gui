@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for an nvoc that writes. Takes only the arguments in `expect` and gives the prepared answer.
+dir=$(dirname "$0")
+echo "$*" >>"$dir/nvoc.log"
+[ "$*" = "$(cat "$dir/expect")" ] || { echo "unexpected arguments: $*" >&2; exit 64; }
+while [ -e "$dir/hold" ]; do sleep 0.02; done
+cat "$dir/stdout"
+cat "$dir/stderr" >&2
+echo done >>"$dir/nvoc.log"
+exit "$(cat "$dir/code")"

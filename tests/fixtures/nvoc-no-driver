@@ -1,0 +1,9 @@
+#!/bin/sh
+# No driver.
+case "$*" in
+"info -d all --json" | "list --json")
+  echo "error[nvml]: driver not loaded, install nvidia-open and nvidia-utils" >&2
+  exit 1 ;;
+"capabilities --json") echo '{"schema":1,"version":"0.4.0","features":["apply.json","info.gpu_clock_lock","info.offset_ranges","reset.json"]}' ;;
+*) echo "unexpected arguments: $*" >&2; exit 64 ;;
+esac

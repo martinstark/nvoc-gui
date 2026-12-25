@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=nvoc
+GenericName=GPU Overclocking
+Comment=Watch and overclock NVIDIA GPUs with nvoc
+Exec=nvoc-gui
+Icon=nvoc-gui
+Terminal=false
+Categories=System;Monitor;
+Keywords=GPU;graphics;overclock;undervolt;clock;power;temperature;
+StartupWMClass=nvoc-gui

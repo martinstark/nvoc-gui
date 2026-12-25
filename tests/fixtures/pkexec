@@ -1,0 +1,10 @@
+#!/bin/sh
+# Stands in for pkexec, asks nobody and gives no rights. Works in the directory it is started from.
+dir=$(dirname "$0")
+echo "$*" >>"$dir/pkexec.log"
+[ "$1" = "$dir/nvoc" ] || { echo "unexpected program: $1" >&2; exit 64; }
+if [ -e "$dir/refuse" ]; then
+  echo "Error executing command as another user: Not authorized" >&2
+  exit "$(cat "$dir/refuse")"
+fi
+exec "$@"
