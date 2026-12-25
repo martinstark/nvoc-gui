@@ -55,7 +55,7 @@ Profiles and settings are stored in `~/.config/nvoc-gui/`.
 
 NVML can't read locked clocks back, so nvoc-gui shows what nvoc last applied. It is `n/a` after a reboot until nvoc sets them, and out of date if another tool changes them.
 
-> **Warning:** A high core offset may only be stable with its clock lock. Changing the offset alone does not send the lock, and nvoc-gui tells you so. Set both, or save them as a profile.
+> **Warning:** A high core offset may only be stable with its clock lock.
 
 ## Limitations
 
