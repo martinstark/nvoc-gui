@@ -5,6 +5,7 @@ mod experimental;
 mod log;
 mod profiles;
 mod settings;
+mod track;
 mod voltages;
 mod work;
 
@@ -426,16 +427,19 @@ fn screen_readers_get_values_with_their_names() {
     assert_eq!(
         settings,
         [
-            "Core offset: -50 MHz, from stock",
-            "Memory offset: +1006 MHz, from stock",
+            "Core offset: -50 MHz",
+            "Memory offset: +1006 MHz",
             "Power limit: 607 W",
-            "Clock lock: 209–2610 MHz, last applied by nvoc",
+            "Clock lock: 209–2610 MHz, last applied by nvoc, which cannot read it back",
         ]
     );
-    // The window has less room for them.
-    let shown = now(&m).iter().map(|s| s.summary().short).collect::<Vec<_>>();
-    assert_eq!(shown[3], "209–2610 MHz, last applied");
-    assert_eq!(shown[..3], ["-50 MHz, from stock", "+1006 MHz, from stock", "607 W"]);
+    // The window shows no words, and only the unit that is not next to the control.
+    let shown: Vec<_> = now(&m).iter().map(Setting::summary).collect();
+    let texts: [&str; 4] = std::array::from_fn(|i| shown[i].short.as_str());
+    assert_eq!(texts, ["-50", "+1006", "607 W", "209–2610"]);
+    // Who points at the lock learns where it comes from.
+    assert!(shown[..3].iter().all(|s| s.full == s.short));
+    assert!(shown[3].full.ends_with("last applied by nvoc, which cannot read it back"));
     let empty = monitor([info(&[A])]);
     assert_eq!(empty.spoken(Metric::Power), "Power draw: n/a. Chart of the last 120 seconds.");
     assert_eq!(now(&empty)[2].spoken(), "Power limit: n/a");
@@ -444,15 +448,16 @@ fn screen_readers_get_values_with_their_names() {
 #[test]
 fn settings_have_a_state_for_zero_unlocked_and_unknown() {
     let zero = now(&monitor([info(&[r#"{"index":0,"gpu_offset_mhz":0}"#])]));
-    assert_eq!(zero[0].value.to_string(), "0 MHz");
+    let shown = [0, 1, 2, 3].map(|row| zero[row].summary().short);
+    assert_eq!(shown, ["0", "n/a", "n/a", "n/a"]);
     let lock = |state: &str| {
         let gpu = format!(r#"{{"index":0,"gpu_clock_lock":{state}}}"#);
-        now(&monitor([info(&[&gpu])]))[3].spoken()
+        now(&monitor([info(&[&gpu])]))[3].summary().short
     };
     let unlocked = lock(r#"{"state":"unlocked","min_mhz":null,"max_mhz":null}"#);
-    assert_eq!(unlocked, "Clock lock: Unlocked, last applied by nvoc");
-    assert_eq!(lock("null"), "Clock lock: n/a, last applied by nvoc");
-    assert_eq!(lock(r#"{"state":"frozen"}"#), "Clock lock: n/a, last applied by nvoc");
+    assert_eq!(unlocked, "Unlocked");
+    assert_eq!(lock("null"), "n/a");
+    assert_eq!(lock(r#"{"state":"frozen"}"#), "n/a");
 }
 
 #[test]

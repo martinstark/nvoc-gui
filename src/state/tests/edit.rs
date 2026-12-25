@@ -44,7 +44,7 @@ fn hint(m: &Monitor, field: Field) -> Hint {
         Field::MinClock | Field::MaxClock => Row::Clocks,
         _ => Row::Slider(field),
     };
-    m.hint(row, m.slider(field).map(|t| t.value as i64))
+    m.hint(row)
 }
 
 fn problem(m: &Monitor, field: Field) -> String {
@@ -108,12 +108,14 @@ fn edits_are_marked_until_they_are_discarded() {
     m.edit(Field::Power, "90");
     m.edit(Field::MinClock, "300");
     m.edit(Field::MaxClock, "2000");
-    assert_eq!(hint(&m, Field::Core), Hint::Pending("Not applied: +200 MHz".into()));
-    assert_eq!(hint(&m, Field::Power), Hint::Pending("Not applied: 90% (517 W)".into()));
-    assert_eq!(hint(&m, Field::MinClock), Hint::Pending("Not applied: 300 to 2000 MHz".into()));
-    assert_eq!(m.summary(), "3 changes, not applied.");
+    assert_eq!(hint(&m, Field::Core), Hint::Pending("+150 → +200 MHz".into()));
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("100% (575 W) → 90% (517 W)".into()));
+    let Hint::Pending(lock) = hint(&m, Field::MinClock) else { panic!() };
+    assert_eq!(lock.short, "200–2860 → 300–2000 MHz");
+    assert!(lock.full.ends_with("MHz. Only Reset can unlock the clocks again."));
+    assert_eq!((m.summary().as_str(), m.count()), ("", 3));
     // The label stays at what nvoc reports.
-    assert_eq!(now(&m)[0].value.to_string(), "+150 MHz");
+    assert_eq!(now(&m)[0].summary().short, "+150");
     m.discard();
     assert_eq!((m.can_discard(), m.text(Field::Core).as_str()), (false, "150"));
 }
@@ -164,7 +166,7 @@ fn a_limit_that_nvoc_does_not_report_is_not_made_up() {
     }
     m.edit(Field::Core, "5000");
     m.edit(Field::Power, "300");
-    assert_eq!(hint(&m, Field::Power), Hint::Pending("Not applied: 300%".into()));
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("100% (575 W) → 300%".into()));
     let sent = Settings { core_mhz: Some(5000), power_percent: Some(300), ..NONE };
     assert_eq!(settings(&m), Some(sent));
     m.edit(Field::Core, "3000000000");
@@ -192,12 +194,15 @@ fn power_follows_the_whole_watts_of_nvoc() {
     assert_eq!(m.text(Field::Power), "105");
     assert_eq!(m.slider(Field::Power).unwrap().range, 69..=105);
     m.edit(Field::Power, "104");
-    assert_eq!(hint(&m, Field::Power), Hint::Pending("Not applied: 104% (598 W)".into()));
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("105% (600 W) → 104% (598 W)".into()));
     m.edit(Field::Power, "69");
-    assert_eq!(hint(&m, Field::Power), Hint::Pending("Not applied: 69% (400 W)".into()));
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("105% (600 W) → 69% (400 W)".into()));
     // No percentage gives 599 W.
     let odd = set(&set(&gpu(0, "a"), "power_limit_w", "599"), "power_limit_percent", "104");
-    assert_eq!(ready(&[&odd]).text(Field::Power), "104");
+    let mut m = ready(&[&odd]);
+    assert_eq!(m.text(Field::Power), "104");
+    m.edit(Field::Power, "105");
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("104% (599 W) → 105% (600 W)".into()));
 }
 
 #[test]
@@ -328,7 +333,7 @@ fn an_nvoc_without_reset_can_still_apply() {
     m.record_check(capabilities(&["apply.json"]), at(1));
     m.edit(Field::Core, "1");
     assert!(m.can(Act::Apply) && !m.can(Act::Reset) && m.notice().is_some());
-    assert_eq!(m.summary(), "1 change, not applied. The clock lock is not sent.");
+    assert_eq!(m.summary(), "The clock lock is not sent.");
 }
 
 /// The hint about it may be scrolled out of view.
@@ -344,13 +349,12 @@ fn the_summary_says_when_an_offset_is_sent_without_the_clock_lock() {
         let mut m = ready(&[&gpu]);
         let noted = |m: &Monitor| matches!(hint(m, Field::MinClock), Hint::Note(_));
         m.edit(Field::Memory, "0");
-        assert_eq!((m.summary().as_str(), noted(&m)), ("1 change, not applied.", false));
+        assert_eq!((m.summary().as_str(), noted(&m)), ("", false));
         m.edit(Field::Core, "160");
-        let expected = format!("2 changes, not applied. {said}");
-        assert_eq!((m.summary(), noted(&m)), (expected, true));
+        assert_eq!((m.summary().as_str(), noted(&m)), (said, true));
         m.edit(Field::MinClock, "300");
         m.edit(Field::MaxClock, "2000");
-        assert_eq!((m.summary().as_str(), noted(&m)), ("3 changes, not applied.", false));
+        assert_eq!((m.summary().as_str(), noted(&m)), ("", false));
     }
 }
 
@@ -365,7 +369,7 @@ fn the_summary_names_what_to_correct_from_the_top() {
         assert!(!m.can(Act::Apply));
         m.edit(field, right);
     }
-    assert_eq!(m.summary(), "4 changes, not applied.");
+    assert_eq!(m.summary(), "");
     assert!(m.can(Act::Apply));
 }
 
@@ -383,9 +387,11 @@ fn a_typed_clock_lock_is_sent_even_if_it_was_the_last_one() {
     }
     let sent = Settings { clocks_mhz: Some((200, 2860)), core_mhz: Some(300), ..NONE };
     assert_eq!(settings(&m), Some(sent));
-    let again = "As last applied, will be sent again: 200 to 2860 MHz";
-    assert_eq!(hint(&m, Field::MaxClock), Hint::Pending(again.into()));
-    assert_eq!(m.summary(), "2 changes, not applied.");
+    let Hint::Again(again) = hint(&m, Field::MaxClock) else { panic!() };
+    assert_eq!(again.short, "As last applied, sent anyway.");
+    assert!(again.full.ends_with("since the lock cannot be read back."), "{}", again.full);
+    // Only the core offset changes something.
+    assert_eq!((m.summary().as_str(), m.count()), ("", 1));
     // Readings do not take it back.
     m.record(info(&[&gpu(0, "a")]), poll(2));
     assert_eq!(clocks(&m), Some((200, 2860)));

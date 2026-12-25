@@ -167,7 +167,7 @@ impl Monitor {
             0 => "None for this GPU".into(),
             n => format!("{n} for this GPU"),
         });
-        Setting { label: "Profile", value: Value::new(count, ""), note: "".into() }
+        Setting { label: "Profile", value: Value::new(count, ""), with_unit: false, note: "" }
     }
 
     /// Stands in for the name while no profile is picked.

@@ -2,7 +2,7 @@
 
 use std::{fmt, num::IntErrorKind, ops::RangeInclusive};
 
-use super::{Brief, GpuId, Monitor, State};
+use super::{Brief, GpuId, Monitor, State, track::Track};
 use crate::nvoc::{ClockLock, Gpu, Settings};
 
 /// Everything that can be typed.
@@ -135,6 +135,15 @@ impl Field {
         .filter(|r| !r.is_empty())
     }
 
+    /// In what steps the mouse moves a slider.
+    fn round(self) -> i64 {
+        match self {
+            Self::Memory => 25,
+            Self::Power | Self::XbarVolts | Self::SysVolts => 1,
+            _ => 5,
+        }
+    }
+
     /// The value without any tuning. The clocks have none, they are just not locked.
     fn stock(self) -> Option<i64> {
         match self {
@@ -161,6 +170,18 @@ impl Field {
             },
             Self::MinClock | Self::MaxClock => format!("{value} MHz"),
             _ => format!("{} {}", signed(value), self.unit()),
+        }
+    }
+
+    /// From what is set now to `value`, if that is known.
+    fn show_change(self, value: i64, gpu: &Gpu) -> String {
+        let new = self.show(value, gpu);
+        let Some(now) = self.current(gpu) else { return new };
+        match (self, whole(gpu.power_limit_w)) {
+            // nvoc may have been given watts that no percentage gives.
+            (Self::Power, Some(watts)) => format!("{now}% ({watts} W) → {new}"),
+            (Self::Power, None) => format!("{now}% → {new}"),
+            _ => format!("{} → {new}", signed(now)),
         }
     }
 
@@ -191,6 +212,11 @@ impl Field {
         }
     }
 }
+
+/// Why nobody knows what the clocks are locked to.
+const UNREAD: &str = "the lock cannot be read back";
+const ONLY_RESET: &str = "Only Reset can unlock the clocks again.";
+const SET_LOCK: &str = "Enter both clocks to set a lock.";
 
 const TOO_LARGE: &str = "This number is too large.";
 
@@ -297,6 +323,13 @@ impl Row {
         Self::Slider(Field::Sys),
         Self::Slider(Field::SysVolts),
     ];
+
+    pub fn fields(&self) -> &[Field] {
+        match self {
+            Self::Slider(field) => std::slice::from_ref(field),
+            Self::Clocks => &CLOCKS,
+        }
+    }
 }
 
 /// The line below a control.
@@ -307,25 +340,11 @@ pub enum Hint {
     Note(Brief),
     /// Everything is as it was asked for.
     Match(Brief),
-    /// The control is not at what nvoc reports.
+    /// Apply would change this.
     Pending(Brief),
+    /// Apply would send what is set already.
+    Again(Brief),
     Problem(Brief),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Track {
-    pub range: RangeInclusive<i64>,
-    pub value: f64,
-    /// If it is in the range.
-    pub stock: Option<i64>,
-}
-
-impl Track {
-    /// Where the stock value stands, from 0 at the low end to 1 at the high one.
-    pub fn mark(&self) -> Option<f32> {
-        let from_low = |value: i64| (value - self.range.start()) as f32;
-        self.stock.map(|stock| from_low(stock) / from_low(*self.range.end()))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -454,14 +473,15 @@ impl Edits {
         (self.has(Field::Core) || EXPERIMENTAL.iter().any(riskier))
             && CLOCKS.iter().all(|&f| !self.has(f))
     }
+}
 
-    /// How many settings differ. The two clocks are one.
-    pub(super) fn count(&self) -> usize {
-        let changed = |row: &Row| match *row {
-            Row::Slider(field) => self.has(field),
-            Row::Clocks => CLOCKS.iter().any(|&f| self.has(f)),
-        };
-        Row::ALL.iter().filter(|row| changed(row)).count()
+fn show_clocks(gpu: &Gpu, (min, max): (u32, u32)) -> String {
+    match &gpu.gpu_clock_lock {
+        Some(ClockLock::Locked { min_mhz, max_mhz }) => {
+            format!("{min_mhz}–{max_mhz} → {min}–{max} MHz")
+        }
+        Some(ClockLock::Unlocked) => format!("Unlocked → {min}–{max} MHz"),
+        Some(ClockLock::Unknown) | None => format!("{min}–{max} MHz"),
     }
 }
 
@@ -550,6 +570,26 @@ impl Monitor {
         self.settle_previews();
     }
 
+    /// Whether this field holds something that was typed or loaded.
+    pub fn edited(&self, field: Field) -> bool {
+        self.edits().is_some_and(|edits| edits.has(field))
+    }
+
+    /// Whether this field holds something else than what is set now.
+    pub fn differs(&self, field: Field) -> bool {
+        let text = self.edits().and_then(|e| e.get(field));
+        let current = || self.gpu().and_then(|gpu| field.current(gpu));
+        text.is_some_and(|text| !same(text, current()))
+    }
+
+    /// Moves a slider with the mouse to `at`, from 0 at its low end to 1 at its high one. It is
+    /// `width` pixels wide at 100%.
+    pub fn drag(&mut self, field: Field, at: f32, width: f32) {
+        if let Some(track) = self.slider(field) {
+            self.edit(field, &track.snap(at, width, field.round()).to_string());
+        }
+    }
+
     /// One press of + or -. Stops at the ends of the range, and at whole numbers. From outside
     /// the range, only the way back to it is open.
     pub fn step(&mut self, field: Field, up: bool) {
@@ -611,12 +651,10 @@ impl Monitor {
         let range = field.range(gpu).filter(|r| r.start() < r.end())?;
         let current = field.current(gpu)?;
         let value = number(&self.text(field), Some(current)).unwrap_or(current);
-        let value = value.clamp(*range.start() as f64, *range.end() as f64);
-        Some(Track { value, stock: field.stock().filter(|v| range.contains(v)), range })
+        Some(Track::new(range, value, current, field.stock()?))
     }
 
-    /// `slider` is where the slider stands, if there is one.
-    pub fn hint(&self, row: Row, slider: Option<i64>) -> Hint {
+    pub fn hint(&self, row: Row) -> Hint {
         let none = Edits::default();
         let edits = self.edits().unwrap_or(&none);
         let Some(gpu) = self.gpu() else {
@@ -633,27 +671,37 @@ impl Monitor {
         match row {
             Row::Clocks => match edits.clocks(gpu) {
                 Err(problem) => Hint::Problem(problem.into()),
-                Ok(Some((min, max))) => {
-                    let last = CLOCKS.map(|f| f.current(gpu));
-                    let again = last == [Some(min.into()), Some(max.into())];
-                    let what =
-                        if again { "As last applied, will be sent again" } else { "Not applied" };
-                    Hint::Pending(format!("{what}: {min} to {max} MHz").into())
+                Ok(Some(clocks)) if CLOCKS.iter().any(|&f| self.differs(f)) => {
+                    let change = show_clocks(gpu, clocks);
+                    let full = format!("{change}. {ONLY_RESET}");
+                    Hint::Pending(Brief::new(change, full))
                 }
+                Ok(Some(_)) => Hint::Again(Brief::new(
+                    "As last applied, sent anyway.",
+                    format!("This is what nvoc last applied. It is sent anyway, since {UNREAD}."),
+                )),
                 Ok(None) if edits.lacks_lock(gpu) => Hint::Note(unsent_lock(gpu)),
-                Ok(None) => Hint::Plain("Only Reset can unlock the clocks again.".into()),
+                Ok(None) => Hint::Plain(match &gpu.gpu_clock_lock {
+                    Some(ClockLock::Locked { .. }) => {
+                        let last = format!("This is what nvoc last applied, since {UNREAD}.");
+                        Brief::new(ONLY_RESET, format!("{ONLY_RESET} {last}"))
+                    }
+                    Some(ClockLock::Unlocked) => {
+                        let last = format!("nvoc last unlocked the clocks, and {UNREAD}.");
+                        Brief::new(SET_LOCK, format!("{SET_LOCK} {last}"))
+                    }
+                    Some(ClockLock::Unknown) | None => {
+                        let none = format!("nvoc has no record of one, and {UNREAD}.");
+                        Brief::new(SET_LOCK, format!("{SET_LOCK} {none}"))
+                    }
+                }),
             },
             Row::Slider(field) => match edits.get(field).map(|text| field.check(text, gpu)) {
                 Some(Err(problem)) => Hint::Problem(problem.into()),
-                Some(Ok(value)) => {
-                    let what = if field.current(gpu) == Some(value as f64) {
-                        "Same as now, will be sent anyway"
-                    } else {
-                        "Not applied"
-                    };
-                    let value = field.show(slider.unwrap_or(value), gpu);
-                    Hint::Pending(format!("{what}: {value}").into())
+                Some(Ok(value)) if self.differs(field) => {
+                    Hint::Pending(field.show_change(value, gpu).into())
                 }
+                Some(Ok(_)) => Hint::Again("Same as now, sent anyway.".into()),
                 None if !field.is_known(gpu) => Hint::Plain(field.why_fixed(gpu).into()),
                 None => Hint::Plain(match field.show_range(gpu) {
                     Some(range) => range.into(),

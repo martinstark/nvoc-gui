@@ -1,7 +1,7 @@
 use super::{
     edit::{set, settings},
     experimental::{self, FEATURES, hint, line, lines, run_on, shelve, told},
-    profiles::marked,
+    profiles::{again, marked},
     *,
 };
 use crate::{
@@ -46,17 +46,17 @@ fn voltages_have_rows_beside_their_offsets() {
     let shown: Vec<_> = m.settings().map(|(row, s)| (row, s.spoken())).collect();
     let field = |field, text: &str| (Row::Slider(field), text.to_owned());
     let expected = [
-        field(Field::Xbar, "XBAR offset: +100 MHz, from stock"),
-        field(Field::XbarVolts, "XBAR voltage: +10 mV, from stock"),
-        field(Field::Sys, "SYS offset: 0 MHz, from stock"),
-        field(Field::SysVolts, "SYS voltage: -5 mV, from stock"),
+        field(Field::Xbar, "XBAR offset: +100 MHz"),
+        field(Field::XbarVolts, "XBAR voltage: +10 mV"),
+        field(Field::Sys, "SYS offset: 0 MHz"),
+        field(Field::SysVolts, "SYS voltage: -5 mV"),
     ];
     assert_eq!((shown.len(), &shown[4..]), (8, &expected[..]));
     assert_eq!(Field::XbarVolts.unit(), "mV");
     assert_eq!(hint(&m, Field::SysVolts), Hint::Plain("-50 to +50 mV".into()));
     // In steps of 5, but every whole number can be typed.
     m.step(Field::XbarVolts, true);
-    assert_eq!(hint(&m, Field::XbarVolts), Hint::Pending("Not applied: +15 mV".into()));
+    assert_eq!(hint(&m, Field::XbarVolts), Hint::Pending("+10 → +15 mV".into()));
     m.edit(Field::XbarVolts, "48");
     m.step(Field::XbarVolts, true);
     assert_eq!(m.text(Field::XbarVolts), "50");
@@ -140,7 +140,7 @@ fn a_lower_voltage_without_the_clock_lock_is_mentioned() {
     ] {
         let mut m = on();
         m.edit(field, text);
-        let noted = matches!(m.hint(Row::Clocks, None), Hint::Note(_));
+        let noted = matches!(m.hint(Row::Clocks), Hint::Note(_));
         let said = m.summary().ends_with("The clock lock is not sent.");
         assert_eq!((noted, said), (expected, expected), "{field:?} {text}");
     }
@@ -227,6 +227,15 @@ const PROFILE: Values = Values {
     xbar_voltage_mv: Some(20),
     sys_offset_mhz: None,
     sys_voltage_mv: Some(-20),
+};
+
+/// What is set already.
+const SAME: Values = Values {
+    clock_lock: Some(Clocks { min_mhz: 200, max_mhz: 2860 }),
+    xbar_offset_mhz: Some(100),
+    xbar_voltage_mv: Some(10),
+    sys_voltage_mv: Some(-5),
+    ..PROFILE
 };
 
 #[test]
@@ -328,18 +337,19 @@ fn amber_is_what_is_sent_whatever_is_done() {
         set(&card(0, "a"), "sys_msvdd_offset_mv", "80"),
     ];
     let mut m = on();
-    let (mut applied, mut wrong) = (0, 0);
+    let (mut applied, mut wrong, mut unchanged) = (0, 0, 0);
     for i in 0..5000 {
         let field = Field::ALL[random(Field::ALL.len())];
         match random(40) {
             0 => m.discard(),
             1 => drop(m.set_experimental(!m.experimental)),
             2 => m.record(info(&[&cards[random(cards.len())], &card(1, "b")]), poll(i + 2)),
-            3 => {
-                shelve(&mut m, PROFILE);
+            3 | 18 => {
+                shelve(&mut m, [PROFILE, SAME][random(2)]);
                 m.load();
             }
             4..12 => m.step(field, random(2) == 0),
+            12..18 => m.drag(field, random(1001) as f32 / 1000., 332.),
             _ => m.edit(field, texts[random(texts.len())]),
         }
         let [amber, red] = marked(&m);
@@ -347,17 +357,24 @@ fn amber_is_what_is_sent_whatever_is_done() {
             Some(change) => {
                 applied += 1;
                 let sent = sent(&settings(&m).unwrap());
-                assert_eq!((&sent, red.len()), (&amber, 0), "step {i}");
+                // Amber is what changes. The rest says that it is sent anyway.
+                let same = again(&m);
+                let marked = |row: &Row| amber.contains(row) || same.contains(row);
+                let marked: Vec<_> = Row::ALL.into_iter().filter(marked).collect();
+                assert_eq!((&sent, red.len()), (&marked, 0), "step {i}");
+                assert_eq!((amber.len() + same.len(), m.count()), (sent.len(), amber.len()));
+                unchanged += same.len();
                 assert!(m.experimental || !change.action.is_experimental(), "step {i}");
             }
             None => {
                 wrong += usize::from(!red.is_empty());
-                assert!(amber.is_empty() || !red.is_empty(), "step {i}");
+                let any = !amber.is_empty() || !again(&m).is_empty();
+                assert!(m.count() == 0 && (!any || !red.is_empty()), "step {i}");
             }
         }
         assert!(amber.iter().chain(&red).all(|row| m.rows().contains(row)), "step {i}");
     }
-    assert!(applied > 200 && wrong > 200, "{applied} {wrong}");
+    assert!(applied > 200 && wrong > 200 && unchanged > 100, "{applied} {wrong} {unchanged}");
 }
 
 #[test]
@@ -401,10 +418,7 @@ fn a_fractional_reading_is_shown_as_it_is() {
         m.edit(Field::XbarVolts, text);
         let expected = format!("-d GPU-a --experimental --xbar-msvdd-offset={text} --json");
         assert_eq!(line(&m, Act::Apply), expected);
-        assert_eq!(
-            hint(&m, Field::XbarVolts),
-            Hint::Pending(format!("Not applied: +{text} mV").into())
-        );
+        assert_eq!(hint(&m, Field::XbarVolts), Hint::Pending(format!("+12.5 → +{text} mV").into()));
     }
     for text in ["12.6", "12."] {
         m.edit(Field::XbarVolts, text);
@@ -438,7 +452,7 @@ fn a_fractional_reading_is_compared_as_it_is() {
         let mut m = with(true, &[&fractional()]);
         m.edit(field, text);
         assert_eq!(settings(&m).map(|s| sent(&s)), Some(vec![Row::Slider(field)]));
-        let noted = matches!(m.hint(Row::Clocks, None), Hint::Note(_));
+        let noted = matches!(m.hint(Row::Clocks), Hint::Note(_));
         assert_eq!(noted, risky, "{field:?} {text}");
     }
     let detail = with(false, &[&fractional()]).reset_question().unwrap().detail;
@@ -589,17 +603,17 @@ fn sliders_mark_the_stock_value() {
             Row::Slider(field) => Some((field, m.slider(field)?)),
             Row::Clocks => None,
         });
-        sliders.map(|(field, track)| (field, track.stock, track.mark())).collect::<Vec<_>>()
+        sliders.map(|(field, track)| (field, track.stock, track.stock_mark())).collect::<Vec<_>>()
     };
     let expected = [
-        (Field::Core, Some(0), Some(0.5)),
-        (Field::Memory, Some(0), Some(0.25)),
+        (Field::Core, 0, Some(0.5)),
+        (Field::Memory, 0, Some(0.25)),
         // 100% of the range from 69 to 105%.
-        (Field::Power, Some(100), Some(31. / 36.)),
-        (Field::Xbar, Some(0), Some(0.5)),
-        (Field::XbarVolts, Some(0), Some(0.5)),
-        (Field::Sys, Some(0), Some(0.5)),
-        (Field::SysVolts, Some(0), Some(0.5)),
+        (Field::Power, 100, Some(31. / 36.)),
+        (Field::Xbar, 0, Some(0.5)),
+        (Field::XbarVolts, 0, Some(0.5)),
+        (Field::Sys, 0, Some(0.5)),
+        (Field::SysVolts, 0, Some(0.5)),
     ];
     assert_eq!(marks(&m), expected);
     // Whatever the slider is at.
@@ -614,7 +628,7 @@ fn a_stock_value_outside_the_range_is_not_marked() {
     let limits = |low: &str, high: &str| {
         let gpu = set(&card(0, "a"), "xbar_msvdd_offset_min_mv", low);
         let m = with(true, &[&set(&gpu, "xbar_msvdd_offset_max_mv", high)]);
-        m.slider(Field::XbarVolts).unwrap().mark()
+        m.slider(Field::XbarVolts).unwrap().stock_mark()
     };
     assert_eq!([limits("-50", "-10"), limits("1", "50")], [None, None]);
     assert_eq!([limits("-50", "0"), limits("0", "50")], [Some(1.), Some(0.)]);

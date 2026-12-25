@@ -132,17 +132,17 @@ fn loaded_values_are_sent_even_if_they_equal_the_reading() {
     let all = |m: &Monitor| {
         assert_eq!(settings(m), Some(READ_SETTINGS));
         assert!(m.can(Act::Apply) && m.can(Act::Preview) && m.can_discard());
-        assert_eq!(m.summary(), "4 changes, not applied.");
+        assert_eq!(m.summary(), "");
     };
     all(&m);
-    let hint = |m: &Monitor, field| m.hint(Row::Slider(field), None);
-    let anyway =
-        |what: &str| Hint::Pending(format!("Same as now, will be sent anyway: {what}").into());
-    assert_eq!(hint(&m, Field::Core), anyway("+150 MHz"));
-    assert_eq!(hint(&m, Field::Memory), anyway("+1000 MHz"));
-    assert!(
-        matches!(hint(&m, Field::Power), Hint::Pending(t) if t.short.starts_with("Same as now"))
-    );
+    let hint = |m: &Monitor, field| m.hint(Row::Slider(field));
+    for field in [Field::Core, Field::Memory, Field::Power] {
+        assert_eq!(hint(&m, field), Hint::Again("Same as now, sent anyway.".into()));
+        assert!(!m.differs(field) && m.slider(field).unwrap().change().is_none());
+    }
+    // None of them is a change.
+    assert_eq!(Act::Apply.counted(m.count()), "Apply");
+    assert_eq!(m.spoken_summary(), "Apply sends only what is set already.");
 
     // The same reading, no reading, another GPU, and a GPU that was away.
     m.record(both(), poll(3));
@@ -164,7 +164,8 @@ fn loaded_values_are_sent_even_if_they_equal_the_reading() {
     let other = set(&gpu(0, "a"), "gpu_offset_mhz", "856");
     m.record(info(&[&other, &gpu(1, "b")]), poll(9));
     all(&m);
-    assert_eq!(hint(&m, Field::Core), Hint::Pending("Not applied: +150 MHz".into()));
+    assert_eq!(hint(&m, Field::Core), Hint::Pending("+856 → +150 MHz".into()));
+    assert_eq!(Act::Apply.counted(m.count()), "Apply 1 change");
     m.record(both(), poll(10));
     all(&m);
 
@@ -181,7 +182,6 @@ fn editing_a_loaded_value_makes_it_a_typed_one() {
     m.edit(Field::Core, "150");
     let rest = Settings { core_mhz: None, ..READ_SETTINGS };
     assert_eq!(settings(&m), Some(rest));
-    assert_eq!(m.summary(), "3 changes, not applied.");
     m.step(Field::Memory, true);
     m.step(Field::Memory, false);
     assert_eq!(settings(&m), Some(Settings { memory_mhz: None, ..rest }));
@@ -219,18 +219,39 @@ fn what_was_not_applied_of_a_loaded_profile_stays() {
     assert_eq!((settings(&m), m.can_discard()), (None, false));
 }
 
-/// The settings that the window highlights, and those that it shows as wrong.
-pub fn marked(m: &Monitor) -> [Vec<Row>; 2] {
-    let hint = |row| match row {
-        Row::Slider(field) => m.hint(row, m.slider(field).map(|t| t.value as i64)),
-        Row::Clocks => m.hint(row, None),
-    };
-    let rows = |is: fn(&Hint) -> bool| Row::ALL.into_iter().filter(|r| is(&hint(*r))).collect();
-    [rows(|h| matches!(h, Hint::Pending(_))), rows(|h| matches!(h, Hint::Problem(_)))]
+fn differs(m: &Monitor, row: Row) -> bool {
+    match row {
+        Row::Slider(field) => m.differs(field),
+        Row::Clocks => m.differs(Field::MinClock) || m.differs(Field::MaxClock),
+    }
 }
 
-/// These settings are highlighted, none is wrong, and Apply would send exactly these.
-fn assert_unapplied(m: &Monitor, rows: &[Row]) {
+/// The settings that the window highlights, and those that it shows as wrong.
+pub fn marked(m: &Monitor) -> [Vec<Row>; 2] {
+    let rows = |is: fn(&Hint) -> bool| Row::ALL.into_iter().filter(|r| is(&m.hint(*r))).collect();
+    let all: [Vec<Row>; 2] =
+        [rows(|h| matches!(h, Hint::Pending(_))), rows(|h| matches!(h, Hint::Problem(_)))];
+    // The hints say the same as the colours of the inputs and the sliders.
+    let amber: Vec<_> = Row::ALL.into_iter().filter(|r| differs(m, *r)).collect();
+    assert_eq!(all[0], amber.into_iter().filter(|r| !all[1].contains(r)).collect::<Vec<_>>());
+    for row in &all[0] {
+        if let Row::Slider(field) = *row
+            && let Some(track) = m.slider(field)
+        {
+            assert_eq!(track.change().is_some(), track.applied != track.value, "{field:?}");
+        }
+    }
+    all
+}
+
+/// Those that are sent although they are set already.
+pub fn again(m: &Monitor) -> Vec<Row> {
+    Row::ALL.into_iter().filter(|r| matches!(m.hint(*r), Hint::Again(_))).collect()
+}
+
+/// These settings are highlighted, these are the same as now, none is wrong, and Apply would send
+/// exactly these.
+fn assert_unapplied(m: &Monitor, amber: &[Row], same: &[Row]) {
     let [core, memory, power, clocks, ..] = Row::ALL;
     assert!(m.can(Act::Apply));
     let sent = settings(m).unwrap();
@@ -241,7 +262,10 @@ fn assert_unapplied(m: &Monitor, rows: &[Row]) {
         (clocks, sent.clocks_mhz.is_some()),
     ];
     let sent: Vec<_> = sent.into_iter().filter(|(_, sent)| *sent).map(|(row, _)| row).collect();
-    assert_eq!((marked(m), sent), ([rows.to_vec(), vec![]], rows.to_vec()));
+    assert_eq!((marked(m), again(m)), ([amber.to_vec(), vec![]], same.to_vec()));
+    let marked = |row: &Row| amber.contains(row) || same.contains(row);
+    assert_eq!(sent, Row::ALL.into_iter().filter(marked).collect::<Vec<_>>());
+    assert_eq!(m.count(), amber.len());
 }
 
 #[test]
@@ -251,15 +275,15 @@ fn a_setting_is_highlighted_as_long_as_apply_would_send_it() {
     assert_eq!(marked(&m), [vec![], vec![]]);
     // The hints below the clocks also change with the core offset.
     m.edit(Field::Core, "160");
-    assert_unapplied(&m, &[core]);
+    assert_unapplied(&m, &[core], &[]);
     m.edit(Field::Memory, "9999");
     assert_eq!(marked(&m), [vec![core], vec![memory]]);
     m.edit(Field::Memory, "2000");
     m.edit(Field::Core, "150");
-    assert_unapplied(&m, &[memory]);
+    assert_unapplied(&m, &[memory], &[]);
     // The same lock again.
     m.edit(Field::MaxClock, "2860");
-    assert_unapplied(&m, &[memory, clocks]);
+    assert_unapplied(&m, &[memory], &[clocks]);
     m.edit(Field::MinClock, "2900");
     assert_eq!(marked(&m), [vec![memory], vec![clocks]]);
     m.discard();
@@ -267,15 +291,15 @@ fn a_setting_is_highlighted_as_long_as_apply_would_send_it() {
     // The same values as now, but Apply sends them.
     m.load();
     let all = m.rows().to_vec();
-    assert_unapplied(&m, &all);
+    assert_unapplied(&m, &[], &all);
     // While nvoc is at it, and after a write that did nothing.
     let Some(Press::Start(meant)) = m.press(Act::Apply) else { panic!() };
     m.begin(Act::Apply, &meant, at(2)).unwrap();
-    assert_eq!(marked(&m), [all.clone(), vec![]]);
+    assert_eq!((marked(&m), again(&m)), ([vec![], vec![]], all.clone()));
     m.finish(Ending { outcome: Outcome::Dismissed, warnings: vec![] });
     m.record(both(), poll(3));
-    assert_unapplied(&m, &all);
-    // Without a reading, too.
+    assert_unapplied(&m, &[], &all);
+    // Without a reading, nobody knows whether they are the same.
     m.record(failed(), poll(4));
     assert_eq!(marked(&m), [all, vec![]]);
     m.record(both(), poll(5));
@@ -287,7 +311,7 @@ fn a_setting_is_highlighted_as_long_as_apply_would_send_it() {
         (Part::PowerLimit, Fate::Unreported),
     ];
     apply(&mut m, &fates);
-    assert_unapplied(&m, &[memory, power, clocks]);
+    assert_unapplied(&m, &[], &[memory, power, clocks]);
     apply(&mut m, &fates.map(|(part, _)| (part, DONE)));
     assert_eq!(marked(&m), [vec![], vec![]]);
 }
@@ -367,8 +391,7 @@ fn values_outside_the_limits_are_marked_and_not_clamped() {
             Field::MinClock | Field::MaxClock => Row::Clocks,
             _ => Row::Slider(field),
         };
-        let at = m.slider(field).map(|t| t.value as i64);
-        assert!(matches!(m.hint(row, at), Hint::Problem(_)), "{values:?}");
+        assert!(matches!(m.hint(row), Hint::Problem(_)), "{values:?}");
         assert!(!m.can(Act::Apply) && !m.can(Act::Preview), "{values:?}");
         assert!(m.press(Act::Apply).is_none());
         let name = match row {
@@ -692,7 +715,7 @@ fn names_are_checked_while_they_are_typed() {
 
 #[test]
 fn says_that_a_clock_lock_is_not_sent_with_a_new_core_offset() {
-    let hint = |m: &Monitor| m.hint(Row::Clocks, None);
+    let hint = |m: &Monitor| m.hint(Row::Clocks);
     let mut m = ready(&[&gpu(0, "a")]);
     m.edit(Field::Memory, "0");
     assert!(matches!(hint(&m), Hint::Plain(_)));
@@ -711,13 +734,13 @@ fn says_that_a_clock_lock_is_not_sent_with_a_new_core_offset() {
         for typed in ["", "2", same] {
             m.edit(field, typed);
         }
-        assert!(matches!(hint(&m), Hint::Pending(_)));
+        assert!(matches!(hint(&m), Hint::Again(_)));
         assert_eq!(settings(&m).unwrap().clocks_mhz, Some((200, 2860)));
         m.record(info(&[&gpu(0, "a")]), poll(3));
         assert_eq!(settings(&m).unwrap().clocks_mhz, Some((200, 2860)));
     }
     m.edit(Field::MaxClock, "2860");
-    assert!(matches!(hint(&m), Hint::Pending(_)));
+    assert!(matches!(hint(&m), Hint::Again(_)));
     m.edit(Field::MaxClock, "");
     assert!(matches!(hint(&m), Hint::Problem(_)));
     m.edit(Field::MinClock, "");

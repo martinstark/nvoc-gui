@@ -43,7 +43,7 @@ pub fn target(letter: &str) -> Target {
 }
 
 pub fn hint(m: &Monitor, field: Field) -> Hint {
-    m.hint(Row::Slider(field), m.slider(field).map(|t| t.value as i64))
+    m.hint(Row::Slider(field))
 }
 
 pub fn told(m: &Monitor) -> (Severity, String, String) {
@@ -111,18 +111,18 @@ fn switched_on_there_are_two_more_offsets() {
 
     let rows: Vec<_> = m.settings().map(|(row, s)| (row, s.spoken())).collect();
     let expected = [
-        (Row::Slider(Field::Xbar), "XBAR offset: +100 MHz, from stock".to_owned()),
-        (Row::Slider(Field::Sys), "SYS offset: 0 MHz, from stock".to_owned()),
+        (Row::Slider(Field::Xbar), "XBAR offset: +100 MHz".to_owned()),
+        (Row::Slider(Field::Sys), "SYS offset: 0 MHz".to_owned()),
     ];
     assert_eq!((rows.len(), &rows[4..]), (6, &expected[..]));
     assert_eq!(hint(&m, Field::Sys), Hint::Plain("-500 to +500 MHz".into()));
     assert_eq!(
         m.slider(Field::Xbar),
-        Some(Track { range: -1000..=1000, value: 100., stock: Some(0) })
+        Some(Track { range: -1000..=1000, value: 100., applied: 100., stock: 0 })
     );
 
     m.step(Field::Xbar, true);
-    assert_eq!(hint(&m, Field::Xbar), Hint::Pending("Not applied: +110 MHz".into()));
+    assert_eq!(hint(&m, Field::Xbar), Hint::Pending("+100 → +110 MHz".into()));
     assert_eq!(marked(&m), [vec![Row::Slider(Field::Xbar)], vec![]]);
     assert_eq!(line(&m, Act::Apply), "-d GPU-a --experimental --xbar-offset=110 --json");
     m.edit(Field::Sys, "501");
@@ -130,7 +130,7 @@ fn switched_on_there_are_two_more_offsets() {
     assert_eq!((m.summary().as_str(), m.can(Act::Apply)), ("Correct the SYS offset first.", false));
     m.edit(Field::Sys, "-20");
     m.edit(Field::Core, "160");
-    assert_eq!(m.summary(), "3 changes, not applied. The clock lock is not sent.");
+    assert_eq!(m.summary(), "The clock lock is not sent.");
     let sent = Settings {
         core_mhz: Some(160),
         xbar_mhz: Some(110),
@@ -241,7 +241,7 @@ fn an_offset_that_cannot_be_read_cannot_be_changed() {
     // The other one still works.
     let null = set(&card(0, "a"), "sys_offset_mhz", "null");
     let mut m = with(true, &[&null]);
-    assert_eq!(now(&m)[5].spoken(), "SYS offset: n/a, from stock");
+    assert_eq!(now(&m)[5].spoken(), "SYS offset: n/a");
     m.edit(Field::Xbar, "110");
     assert!(m.can(Act::Apply));
     // An edit from before is not sent.
@@ -256,7 +256,7 @@ fn an_offset_that_cannot_be_read_cannot_be_changed() {
 
 #[test]
 fn a_higher_offset_without_the_clock_lock_is_mentioned() {
-    let note = |m: &Monitor| matches!(m.hint(Row::Clocks, None), Hint::Note(_));
+    let note = |m: &Monitor| matches!(m.hint(Row::Clocks), Hint::Note(_));
     for (field, text, expected) in [
         (Field::Xbar, "110", true),
         (Field::Xbar, "90", false),

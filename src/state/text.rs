@@ -108,38 +108,48 @@ impl fmt::Display for Value {
 pub struct Setting {
     pub label: &'static str,
     pub value: Value,
-    pub note: Brief,
+    /// Whether the unit is part of what is shown. Otherwise it is next to the control.
+    pub with_unit: bool,
+    /// What else there is to know, if anything.
+    pub note: &'static str,
 }
 
 impl Setting {
     /// One sentence for screen readers.
     pub fn spoken(&self) -> String {
-        format!("{}: {}", self.label, self.summary().full)
+        match self.note {
+            "" => format!("{}: {}", self.label, self.value),
+            note => format!("{}: {}, {note}", self.label, self.value),
+        }
     }
 
-    /// The value and what it means.
+    /// Only the value, unless there is more to say.
     pub fn summary(&self) -> Brief {
-        let with = |note: &str| match note {
-            "" => self.value.to_string(),
-            _ => format!("{}, {note}", self.value),
-        };
-        Brief::new(with(&self.note.short), with(&self.note.full))
+        let short = if self.with_unit { self.value.to_string() } else { self.value.number.clone() };
+        match self.note {
+            "" => short.into(),
+            note => Brief::new(short, format!("{}, {note}", self.value)),
+        }
     }
 }
 
 fn offset(label: &'static str, value: Option<impl Into<f64>>, unit: &'static str) -> Setting {
     let number = value.map(|v| signed(v.into()));
-    Setting { label, value: Value::new(number, unit), note: "from stock".into() }
+    Setting { label, value: Value::new(number, unit), with_unit: false, note: "" }
 }
 
 /// In the order of `Row::ALL`.
 fn settings(gpu: Option<&Gpu>) -> [Setting; Row::ALL.len()] {
-    let lock = match gpu.and_then(|g| g.gpu_clock_lock.as_ref()) {
-        Some(ClockLock::Locked { min_mhz, max_mhz }) => {
-            Value::new(Some(format!("{min_mhz}–{max_mhz}")), "MHz")
+    let last = "last applied by nvoc, which cannot read it back";
+    let (lock, note) = match gpu.map(|g| g.gpu_clock_lock.as_ref()) {
+        Some(Some(ClockLock::Locked { min_mhz, max_mhz })) => {
+            (Value::new(Some(format!("{min_mhz}–{max_mhz}")), "MHz"), last)
         }
-        Some(ClockLock::Unlocked) => Value::new(Some("Unlocked".into()), ""),
-        Some(ClockLock::Unknown) | None => Value::new(None, ""),
+        Some(Some(ClockLock::Unlocked)) => (Value::new(Some("Unlocked".into()), ""), last),
+        Some(Some(ClockLock::Unknown) | None) => {
+            (Value::new(None, ""), "nvoc has no record of a lock and cannot read it")
+        }
+        None => (Value::new(None, ""), ""),
     };
     [
         offset("Core offset", gpu.and_then(|g| g.gpu_offset_mhz), "MHz"),
@@ -147,14 +157,11 @@ fn settings(gpu: Option<&Gpu>) -> [Setting; Row::ALL.len()] {
         Setting {
             label: "Power limit",
             value: Value::new(gpu.and_then(|g| g.power_limit_w).map(|w| w.to_string()), "W"),
-            // nvoc rounds its percentage down, so it may differ from the one to type.
-            note: "".into(),
+            // The control has the percentage.
+            with_unit: true,
+            note: "",
         },
-        Setting {
-            label: "Clock lock",
-            value: lock,
-            note: Brief::new("last applied", "last applied by nvoc"),
-        },
+        Setting { label: "Clock lock", value: lock, with_unit: false, note },
         offset("XBAR offset", gpu.and_then(|g| g.xbar_offset_mhz), "MHz"),
         offset("XBAR voltage", gpu.and_then(|g| g.xbar_msvdd_offset_mv), "mV"),
         offset("SYS offset", gpu.and_then(|g| g.sys_offset_mhz), "MHz"),

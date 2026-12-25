@@ -7,6 +7,8 @@ mod messages;
 mod profiles;
 pub mod scale;
 mod settings;
+mod track;
+mod typing;
 
 use std::time::{Duration, Instant};
 
@@ -36,6 +38,7 @@ use layout::Layout;
 use messages::Messages;
 use scale::{dp, dp_px};
 pub use settings::Settings;
+use typing::Typing;
 
 const TICK: Duration = Duration::from_secs(1);
 
@@ -82,6 +85,11 @@ pub struct App {
     store: Store,
     sliders: Vec<(Field, Entity<SliderState>)>,
     inputs: Vec<(Field, Entity<InputState>)>,
+    typing: Typing,
+    /// Which fields had edits when the inputs were last brought up to date.
+    edited: [bool; Field::ALL.len()],
+    /// The slider that the mouse button went down on, until it is up.
+    held: Option<Field>,
     shelf: Entity<profiles::Shelf>,
     /// What the shelf holds.
     names: Vec<Name>,
@@ -116,6 +124,7 @@ impl App {
         });
         let (sliders, inputs, mut _subscriptions) = Self::new_controls(window, cx);
         _subscriptions.push(picked);
+        _subscriptions.push(cx.on_focus_lost(window, Self::leave_hidden_input));
         let shelf = Self::new_shelf(&mut _subscriptions, window, cx);
         Self::ask_before_closing(window, cx);
         let mut app = Self {
@@ -130,6 +139,9 @@ impl App {
             store,
             sliders,
             inputs,
+            typing: Typing::default(),
+            edited: [false; Field::ALL.len()],
+            held: None,
             shelf,
             names: vec![],
             messages: Messages::new(cx),

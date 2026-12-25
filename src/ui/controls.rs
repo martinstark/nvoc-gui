@@ -2,12 +2,12 @@ use std::{rc::Rc, time::Duration};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, StyledExt, WindowExt, amber_500,
+    ActiveTheme, Disableable, FocusableExt, StyledExt, WindowExt, amber_500, amber_600, amber_700,
     button::{Button, ButtonVariant, ButtonVariants},
     dialog::DialogId,
     h_flex,
     input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction},
-    slider::{Slider, SliderEvent, SliderState},
+    slider::{SliderEvent, SliderState},
     v_flex,
 };
 
@@ -18,6 +18,7 @@ use super::{
     layout::{INPUT, Layout, NAME, UNIT},
     now,
     scale::{dp, dp_px},
+    track,
 };
 use crate::{
     nvoc::Ending,
@@ -42,10 +43,14 @@ impl App {
             subscriptions.push(cx.subscribe_in(
                 &slider,
                 window,
-                move |this, _, event, window, cx| {
-                    if let SliderEvent::Change(value) = event {
-                        this.edit(field, &whole(value.end()).to_string(), window, cx);
+                move |this, slider, event, window, cx| {
+                    let SliderEvent::Change(value) = event else { return };
+                    let held = this.held == Some(field);
+                    match pointed(held, slider.read(cx), value.end(), window) {
+                        Some((at, width)) => this.monitor.drag(field, at, width),
+                        None => this.monitor.edit(field, &whole(value.end()).to_string()),
                     }
+                    this.changed(window, cx);
                 },
             ));
             (field, slider)
@@ -72,11 +77,23 @@ impl App {
             subscriptions.push(cx.subscribe_in(
                 &input,
                 window,
-                move |this, input, event, window, cx| {
-                    if let InputEvent::Change = event {
+                move |this, input, event, window, cx| match event {
+                    InputEvent::Change => {
                         let text = input.read(cx).value();
-                        this.edit(field, &text, window, cx);
+                        this.monitor.edit(field, &text);
+                        this.changed(window, cx);
+                        this.typing.typed();
                     }
+                    // What is typed next replaces the value. A click does this when it ends.
+                    InputEvent::Focus => {
+                        if this.typing.focus() && window.last_input_was_keyboard() {
+                            input.update(cx, |input, cx| input.select_all(window, cx));
+                        }
+                    }
+                    InputEvent::Blur => {
+                        this.typing.blur(input.focus_handle(cx).is_focused(window));
+                    }
+                    _ => {}
                 },
             ));
             subscriptions.push(cx.subscribe_in(
@@ -92,16 +109,38 @@ impl App {
         (sliders, inputs.into(), subscriptions)
     }
 
-    fn edit(&mut self, field: Field, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.monitor.edit(field, text);
-        self.changed(window, cx);
+    /// The end of a click into an input. It does not select everything if it selected something
+    /// itself.
+    fn enter(&mut self, _: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(entered) = self.typing.release()
+            && let Some((_, input)) = self.inputs.iter().find(|(field, _)| *field == entered)
+            && input.focus_handle(cx).is_focused(window)
+            && input.read(cx).selected_range().is_empty()
+        {
+            input.update(cx, |input, cx| input.select_all(window, cx));
+        }
     }
 
     /// Makes sliders and inputs show what the monitor says. Neither reports this as a change.
     pub(super) fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         for (field, input) in &self.inputs {
-            if let Some(text) = self.monitor.correction(*field, &input.read(cx).value()) {
-                input.update(cx, |input, cx| input.set_value(text, window, cx));
+            let (text, selected) = (input.read(cx).value(), input.read(cx).selected_range());
+            let focused = input.focus_handle(cx).is_focused(window);
+            let edited = self.monitor.edited(*field);
+            let was_edited = std::mem::replace(&mut self.edited[*field as usize], edited);
+            let correction = self.monitor.correction(*field, &text);
+            let renewed = correction.is_some() || (was_edited && !edited);
+            if let Some(correction) = correction {
+                let all = focused && !text.is_empty() && selected == (0..text.len());
+                input.update(cx, |input, cx| {
+                    input.set_value(correction, window, cx);
+                    if all {
+                        input.select_all(window, cx);
+                    }
+                });
+            }
+            if focused && renewed {
+                self.typing.renew(*field, input.read(cx).selected_range());
             }
         }
         for (field, slider) in &self.sliders {
@@ -268,21 +307,15 @@ impl App {
             Row::Slider(field) => self.slider(field),
             Row::Clocks => None,
         };
-        let at = slider.as_ref().map(|(_, slider)| whole(slider.read(cx).value().end()));
-        let hint = self.monitor.hint(row, at);
-        let pending = matches!(hint, Hint::Pending(_));
-        let edge = mark(&hint, cx).filter(|_| pending || matches!(hint, Hint::Problem(_)));
+        let hint = self.monitor.hint(row);
+        let edge = |field| match hint {
+            Hint::Problem(_) => Some(theme.danger),
+            _ => self.monitor.differs(field).then(|| unapplied(cx)),
+        };
         let input = |field: Field| {
-            let input = self.inputs.iter().find(|(f, _)| *f == field).map(|(_, input)| {
-                NumberInput::new(input)
-                    .accessibility_label(format!("{} in {}", field.label(), field.unit()))
-                    .disabled(disabled)
-                    .when_some(edge, |this, color| this.border_color(color))
-                    // Focus replaces the border, but not the tint. A disabled one is gray.
-                    .when_some(edge.filter(|_| !disabled), |this, color| {
-                        this.bg(color.opacity(TINT))
-                    })
-            });
+            let input = self.inputs.iter().find(|(f, _)| *f == field);
+            let input =
+                input.map(|(_, input)| self.input(field, input, edge(field), disabled, window, cx));
             h_flex().w(dp(INPUT)).flex_none().children(input)
         };
         let unit =
@@ -290,15 +323,9 @@ impl App {
         let control = match row {
             Row::Slider(field) => {
                 let drawn = slider.map(|(track, slider)| {
-                    let slider = Slider::new(slider)
-                        .accessibility_label(field.label())
-                        .when(pending, |this| this.bg(unapplied()));
-                    // Unlike the input, the slider does not look disabled by itself.
-                    div()
-                        .relative()
-                        .when(disabled, |this| this.opacity(0.5))
-                        .children(track.mark().map(|at| stock_mark(at, cx)))
-                        .child(slider.disabled(disabled))
+                    let slider =
+                        track::slider(field, &track, slider, edge(field), disabled, window, cx);
+                    self.held(field, slider.into_any_element(), cx)
                 });
                 let track = div().flex_1().mr_2().children(drawn);
                 h_flex()
@@ -329,6 +356,106 @@ impl App {
         line(setting, control, hint, focus, window, cx)
     }
 
+    /// Shows by its colour that the value differs, also with the focus.
+    fn input(
+        &self,
+        field: Field,
+        input: &Entity<InputState>,
+        edge: Option<Hsla>,
+        disabled: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let entered = input.clone();
+        let edge_bg = edge.filter(|_| !disabled);
+        let number = NumberInput::new(input)
+            .accessibility_label(format!("{} in {}", field.label(), field.unit()))
+            .disabled(disabled)
+            .focus_ring(edge.is_none())
+            .when_some(edge, |this, color| this.border_color(color))
+            // A disabled one is gray.
+            .when_some(edge_bg, |this, color| this.bg(color.opacity(TINT)));
+        // The ring of gpui-component comes with a border of its own.
+        let ring = edge_bg.filter(|_| input.focus_handle(cx).is_focused(window)).map(|color| {
+            let (width, radius) = (px(3.), cx.theme().radius);
+            div()
+                .absolute()
+                .inset(-width)
+                .border(width)
+                .border_color(color.opacity(0.5))
+                .rounded(radius + width)
+        });
+        div()
+            .id(("input", field as usize))
+            .relative()
+            .flex_1()
+            .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Left {
+                    let focused = entered.focus_handle(cx).is_focused(window);
+                    let selection = focused.then(|| entered.read(cx).selected_range());
+                    this.typing.press(field, selection);
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(Self::enter))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::enter))
+            .child(number)
+            .children(ring)
+    }
+
+    /// Knows while the mouse holds a slider.
+    fn held(
+        &self,
+        field: Field,
+        slider: AnyElement,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        // Before and after the slider itself gets the click.
+        div()
+            .id(("slider", field as usize))
+            .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, _, _| {
+                if event.button == MouseButton::Left {
+                    this.held = Some(field);
+                }
+            }))
+            .capture_any_mouse_up(cx.listener(Self::let_go))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::let_go))
+            .child(slider)
+    }
+
+    fn let_go(&mut self, event: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.held = None;
+        }
+    }
+
+    /// Tab does nothing from an input that is not there any more. The clock lock is above
+    /// everything that can be hidden.
+    pub(super) fn leave_hidden_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        let shown = if self.monitor.has_readings() { self.monitor.rows() } else { vec![] };
+        let input = |field| self.inputs.iter().find(|(f, _)| *f == field).map(|(_, input)| input);
+        let focused =
+            |field: &Field| input(*field).is_some_and(|i| i.focus_handle(cx).is_focused(window));
+        let mut gone =
+            Row::ALL.into_iter().zip(&self.hints).filter(|(row, _)| !shown.contains(row));
+        let hidden =
+            gone.any(|(row, hint)| hint.is_focused(window) || row.fields().iter().any(focused));
+        if !hidden {
+            return;
+        }
+        match input(Field::MaxClock) {
+            Some(input) if !shown.is_empty() && self.monitor.blocked().is_none() => {
+                window.focus(&input.focus_handle(cx), cx);
+            }
+            // Then Tab starts at the top.
+            _ => window.blur(cx),
+        }
+        // The focus moved after the window was drawn.
+        window.defer(cx, |window, _| window.refresh());
+    }
+
     /// The slider of a field, if nvoc reports enough to draw one.
     fn slider(&self, field: Field) -> Option<(Track, &Entity<SliderState>)> {
         let slider = self.sliders.iter().find(|(f, _)| *f == field).map(|(_, s)| s);
@@ -354,9 +481,15 @@ impl App {
     }
 
     fn actions(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        // As wide with any number, so that nothing moves.
+        let count = self.monitor.count();
+        let widths = (0..=Row::ALL.len())
+            .map(|n| width(&Act::Apply.counted(n), rems(0.875), window, cx))
+            .fold(px(0.), Pixels::max);
         let button = |act: Act| {
             Button::new(act.label())
-                .label(act.label())
+                .label(act.counted(if act == Act::Apply { count } else { 0 }))
+                .when(act == Act::Apply, |this| this.w(widths + dp_px(28., window)))
                 .disabled(!self.monitor.can(act))
                 .on_click(cx.listener(move |this, _, window, cx| this.act(act, window, cx)))
         };
@@ -365,7 +498,7 @@ impl App {
         let summary = h_flex()
             .id("summary")
             .role(Role::Status)
-            .aria_label(summary.clone())
+            .aria_label(self.monitor.spoken_summary())
             .min_w_0()
             .h_8()
             .text_xs()
@@ -401,23 +534,28 @@ impl App {
 /// How much of the colour of its border is behind the text of an input.
 const TINT: f32 = 0.15;
 
-/// The colour of everything that Apply would send. The theme's own warning colour is a lemon
-/// yellow, and has another meaning.
-fn unapplied() -> Hsla {
-    amber_500()
+/// The colour of what Apply would change. The theme's own warning colour is a lemon yellow, and has
+/// another meaning. On white, it has to be darker.
+fn unapplied(cx: &gpui::App) -> Hsla {
+    if cx.theme().is_dark() { amber_500() } else { amber_600() }
 }
 
-/// Shows where the stock value is. Behind the slider, whose bar and thumb cover all but the ends.
-/// The slider puts the centre of its thumb at the same fraction of the same width.
-fn stock_mark(at: f32, cx: &gpui::App) -> Div {
-    let (width, height) = (2., 12.);
-    h_flex()
-        .absolute()
-        .top_0()
-        .bottom_0()
-        .left(relative(at))
-        .ml(-dp(width / 2.))
-        .child(div().w(dp(width)).h(dp(height)).bg(cx.theme().muted_foreground))
+/// The same for text, which needs more contrast.
+fn unapplied_text(cx: &gpui::App) -> Hsla {
+    if cx.theme().is_dark() { amber_500() } else { amber_700() }
+}
+
+/// Where the mouse is on a slider that it just moved to `value`, from 0 to 1, and the width of that
+/// in pixels at 100%. `None` if something else moved it, which counts in the slider's own steps.
+/// Even while the mouse holds it, that can be a key or a screen reader.
+fn pointed(held: bool, slider: &SliderState, value: f32, window: &Window) -> Option<(f32, f32)> {
+    let bounds = slider.bounds();
+    let at = (window.mouse_position().x - bounds.left()) / bounds.size.width;
+    let at = at.clamp(0., 1.);
+    let there = slider.min_value() + at * (slider.max_value() - slider.min_value());
+    // The slider itself only rounds.
+    let is_mouse = held && !window.last_input_was_keyboard() && (there - value).abs() < 0.6;
+    is_mouse.then(|| (at, bounds.size.width / dp_px(1., window)))
 }
 
 /// The colour of the dot in front of a hint, if it has one.
@@ -427,7 +565,8 @@ fn mark(hint: &Hint, cx: &gpui::App) -> Option<Hsla> {
         Hint::Plain(_) => None,
         Hint::Note(_) => Some(theme.info),
         Hint::Match(_) => Some(theme.success),
-        Hint::Pending(_) => Some(unapplied()),
+        Hint::Pending(_) => Some(unapplied(cx)),
+        Hint::Again(_) => Some(theme.muted_foreground),
         Hint::Problem(_) => Some(theme.danger),
     }
 }
@@ -446,7 +585,8 @@ pub(super) fn line(
     let mark = mark(&hint, cx);
     let (color, hint) = match hint {
         Hint::Plain(text) => (theme.muted_foreground, text),
-        Hint::Note(text) | Hint::Match(text) | Hint::Pending(text) => (theme.foreground, text),
+        Hint::Note(text) | Hint::Match(text) | Hint::Again(text) => (theme.foreground, text),
+        Hint::Pending(text) => (unapplied_text(cx), text),
         Hint::Problem(text) => (theme.danger, text),
     };
     let mark = mark.map(|color| div().size(dp(6.)).flex_none().rounded_full().bg(color));

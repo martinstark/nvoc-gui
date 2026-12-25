@@ -3,6 +3,9 @@ use std::{collections::VecDeque, time::Duration};
 /// How far back the charts go.
 pub const WINDOW: Duration = Duration::from_secs(120);
 
+/// How far labels are apart at least, from one to the next, in pixels at 100%.
+const APART: f64 = 14.;
+
 /// When a reading was taken. All times are on a clock that also runs during suspend.
 #[derive(Debug, Clone, Copy)]
 pub struct Poll {
@@ -102,6 +105,18 @@ impl Scale {
         (value - self.min) / (self.max - self.min)
     }
 
+    /// The ticks that get a label on a plot of this height, in pixels at 100%. Between the ends
+    /// only as many as fit.
+    pub fn labels(&self, height: f64) -> Vec<f64> {
+        let ticks: Vec<_> = self.ticks().collect();
+        let steps = ticks.len() - 1;
+        let fits = |every: &usize| {
+            steps.is_multiple_of(*every) && height / steps as f64 * *every as f64 >= APART
+        };
+        let every = (1..=steps).find(fits).unwrap_or(steps);
+        ticks.into_iter().step_by(every).collect()
+    }
+
     pub fn ticks(&self) -> impl Iterator<Item = f64> + use<> {
         let Self { min, max, step } = *self;
         (0..=((max - min) / step).round() as u32).map(move |i| min + f64::from(i) * step)
@@ -186,6 +201,19 @@ mod tests {
             assert!((0. ..=1.).contains(&s.place(value)), "{value}: {s:?}");
             assert!((2..=5).contains(&s.ticks().count()), "{value}: {s:?}");
         }
+    }
+
+    #[test]
+    fn labels_have_room() {
+        let labels = |max: f64, height| Scale { min: 0., max, step: 1. }.labels(height);
+        assert_eq!(labels(4., 56.), [0., 1., 2., 3., 4.]);
+        assert_eq!(labels(4., 55.), [0., 2., 4.]);
+        assert_eq!(labels(4., 27.), [0., 4.]);
+        assert_eq!(labels(3., 42.), [0., 1., 2., 3.]);
+        // Two of three steps would leave out the highest.
+        assert_eq!(labels(3., 41.), [0., 3.]);
+        assert_eq!(labels(2., 27.), [0., 2.]);
+        assert_eq!(labels(2., 0.), [0., 2.]);
     }
 
     #[test]

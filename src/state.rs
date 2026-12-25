@@ -5,19 +5,21 @@ mod log;
 mod profiles;
 mod settings;
 mod text;
+mod track;
 mod work;
 
 use std::{collections::HashMap, time::Duration};
 
 use crate::nvoc::{Capabilities, Error, Gpu, Info, Target};
 use edit::Edits;
-pub use edit::{Field, Hint, Row, Track};
+pub use edit::{Field, Hint, Row};
 pub use experimental::{NAME, Switch};
 pub use history::{History, Poll, Scale, WINDOW};
 pub use log::Entry;
 use log::{Log, Outage};
 use profiles::Shelf;
 pub use text::{Brief, Choice, Message, Metric, Setting, Severity, Value};
+pub use track::Track;
 use work::Work;
 pub use work::{Act, Job, Press, Question, Report};
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use super::{
     GpuId, Message, Monitor, Severity, State, Support,
-    edit::{EXPERIMENTAL, Field, signed},
+    edit::{EXPERIMENTAL, Field, Row, signed},
     experimental::NAME,
     log::What,
     text::sentence,
@@ -31,6 +31,15 @@ impl Act {
         match self {
             Self::Reset => "Reset…",
             _ => self.name(),
+        }
+    }
+
+    /// The same with the number of settings that change.
+    pub fn counted(self, count: usize) -> String {
+        match count {
+            0 => self.label().into(),
+            1 => format!("{} 1 change", self.label()),
+            _ => format!("{} {count} changes", self.label()),
         }
     }
 
@@ -385,7 +394,7 @@ impl Monitor {
 
     /// The state of the edits in a few words, or why there are none, unless the notice says it.
     /// Names what matters for Apply, since the row it is about may be out of view. There is room
-    /// for about 60 characters.
+    /// for about 60 characters. The Apply button says how many there are.
     pub fn summary(&self) -> String {
         if let Some(reason) = self.blocked() {
             return if self.notice().is_some() { String::new() } else { reason.into() };
@@ -396,15 +405,30 @@ impl Monitor {
         if let Some(wrong) = edits.wrong(gpu) {
             return format!("Correct the {wrong} first.");
         }
-        let changes = match edits.count() {
+        match gpu.gpu_clock_lock {
+            _ if !edits.lacks_lock(gpu) => "",
+            Some(ClockLock::Locked { .. }) => "The clock lock is not sent.",
+            _ => "No clock lock is sent.",
+        }
+        .into()
+    }
+
+    /// The same for screen readers, with what the Apply button and the rows say.
+    pub fn spoken_summary(&self) -> String {
+        let summary = self.summary();
+        let changes = match self.count() {
+            0 if self.can(Act::Apply) => "Apply sends only what is set already.".into(),
+            0 => return summary,
             1 => "1 change, not applied.".into(),
             n => format!("{n} changes, not applied."),
         };
-        match gpu.gpu_clock_lock {
-            _ if !edits.lacks_lock(gpu) => changes,
-            Some(ClockLock::Locked { .. }) => format!("{changes} The clock lock is not sent."),
-            _ => format!("{changes} No clock lock is sent."),
-        }
+        format!("{changes} {summary}").trim_end().into()
+    }
+
+    /// How many settings Apply would change now. It may send others that are set already.
+    pub fn count(&self) -> usize {
+        let changes = |row: &&Row| row.fields().iter().any(|&f| self.differs(f));
+        if self.can(Act::Apply) { Row::ALL.iter().filter(changes).count() } else { 0 }
     }
 
     pub(super) fn label_of(&self, target: &Target) -> Option<String> {

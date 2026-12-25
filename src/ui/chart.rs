@@ -43,7 +43,7 @@ pub fn chart(
             let y = |value: f64| plot.bottom() - plot.size.height * scale.place(value) as f32;
 
             let mut labels = vec![];
-            for tick in scale.ticks() {
+            for tick in scale.labels((plot.size.height / one).into()) {
                 let at = point(plot.left(), y(tick));
                 window_.paint_quad(fill(Bounds::new(at, size(plot.size.width, px(1.))), grid));
                 let origin = at - bounds.origin - point(px(6.), px(TEXT_SIZE * 0.7));

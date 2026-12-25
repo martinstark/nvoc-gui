@@ -40,7 +40,7 @@ nvoc-gui runs as your user and changes settings through `pkexec /usr/bin/nvoc`, 
 
 ## Usage
 
-- **Edit** a slider or value. Unapplied settings are amber. Nothing reaches the GPU yet.
+- **Edit** a slider or value. Sliders move in round steps, type a value for anything in between. Unapplied changes are amber. Nothing reaches the GPU yet.
 - **Preview** shows what nvoc would do. No password needed.
 - **Apply** sends the unapplied settings.
 - **Reset** restores the defaults and unlocks the clocks.
