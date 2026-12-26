@@ -3,8 +3,9 @@
 use super::{
     Brief, Hint, Message, Monitor, Question, Setting, Severity, Value,
     edit::{Edits, Field, parse, signed},
+    experimental::is_off,
     log::What,
-    text::sentence,
+    text::{listed, sentence},
 };
 use crate::{
     files,
@@ -99,6 +100,23 @@ fn lacks_lock(values: &Values) -> Option<&'static str> {
     }
 }
 
+/// Why something stays out of the controls, and what.
+type LeftOut = (String, Vec<&'static str>);
+
+fn left_out_text(all: &[LeftOut]) -> String {
+    let text = |(why, parts): &LeftOut| {
+        let mut parts = parts.clone();
+        // Then it is all of them.
+        if *why == is_off() {
+            parts.iter_mut().for_each(|p| *p = p.split(' ').next().unwrap_or(p));
+            parts.dedup();
+        }
+        let why = if parts.len() > 1 { why.replace(" it ", " them ") } else { why.clone() };
+        format!("{} left out, {why}.", listed(&parts))
+    };
+    all.iter().map(text).collect::<Vec<_>>().join(" ")
+}
+
 /// What a new profile would hold.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Draft {
@@ -129,7 +147,15 @@ impl Monitor {
         self.list().iter().map(|p| p.name.clone()).collect()
     }
 
-    pub fn pick(&mut self, name: &Name) {
+    /// Picks a profile and fills in the controls. Refused while they are blocked.
+    pub fn choose(&mut self, name: &Name) {
+        if self.can_file() && self.find(name).is_some() {
+            self.pick(name);
+            self.load();
+        }
+    }
+
+    pub(super) fn pick(&mut self, name: &Name) {
         if let Some(target) = self.target()
             && let Some(shelf) = self.shelves.get_mut(target.uuid())
         {
@@ -137,10 +163,13 @@ impl Monitor {
         }
     }
 
-    /// The profile that Load, Rename and Delete are about.
-    pub fn picked(&self) -> Option<&Profile> {
-        let name = self.shelf()?.picked.as_ref()?;
+    fn find(&self, name: &Name) -> Option<&Profile> {
         self.list().iter().find(|p| p.name == *name)
+    }
+
+    /// The one that was chosen or saved last.
+    pub fn picked(&self) -> Option<&Profile> {
+        self.find(self.shelf()?.picked.as_ref()?)
     }
 
     /// Whether the list is there and nothing else goes on.
@@ -198,50 +227,60 @@ impl Monitor {
                 ),
             });
         }
-        let Some(profile) = self.picked() else {
+        let Some((profile, gpu)) = self.picked().zip(self.gpu()) else {
             return Hint::Plain(if self.list().is_empty() {
                 "Save keeps the values shown below under a name.".into()
             } else {
-                "Load fills in the controls and applies nothing.".into()
+                "Choosing one fills in the controls and applies nothing.".into()
             });
         };
-        let holds = |field| number(&profile.settings, field);
-        let differing = parts(|field| {
-            self.why_out(field).is_none()
-                && holds(field).is_some_and(|v| parse(&self.text(field)) != Ok(v))
-        });
-        let left_out = self.left_out(&profile.settings);
-        let because = |(why, parts): &(String, Vec<_>)| {
-            format!("Not compared, since {why}: {}.", parts.join(", "))
-        };
-        let also: Vec<_> = left_out.iter().map(because).collect();
-        let also = also.join(" ");
-        let with = |text: String, more: &str| format!("{text} {more}").trim_end().to_owned();
-        if profile.settings == Values::default() {
-            Hint::Plain("This profile is empty.".into())
-        } else if self.gpu().is_some() && !self.can_use(&profile.settings) {
-            let all = left_out.into_iter().map(|(why, _)| why).collect::<Vec<_>>().join(" and ");
-            let only = parts(|f| holds(f).is_some()).join(", ");
-            Hint::Plain(Brief::new(
-                format!("Nothing to load, since {all}."),
-                format!("Nothing to load, since {all}. This profile only holds: {only}."),
-            ))
-        } else if !differing.is_empty() {
-            let differing = differing.join(", ");
-            let full = format!("The controls differ from this profile in: {differing}.");
-            let rest: Vec<_> = left_out.into_iter().flat_map(|(_, parts)| parts).collect();
-            let short = format!("Differs in: {differing}.");
-            let short = match &rest[..] {
-                [] => short,
-                rest => format!("{short} Not compared: {}.", rest.join(", ")),
-            };
-            Hint::Plain(Brief::new(short, with(full, &also)))
-        } else if !also.is_empty() {
-            let full = with("The controls show the rest of this profile.".into(), &also);
-            Hint::Plain(Brief::new(also, full))
-        } else {
-            Hint::Match("The controls show this profile.".into())
+        let values = &profile.settings;
+        if *values == Values::default() {
+            return Hint::Plain("This profile is empty.".into());
         }
+        let holds = |field| number(values, field);
+        // A clock lock that nobody knows is never the same.
+        let differs = |field: Field| holds(field).is_some_and(|v| !field.is_now(v as f64, gpu));
+        let differing = parts(|field| self.takes(field) && differs(field));
+        let left_out = left_out_text(&self.left_out(differs));
+        if differing.is_empty() && left_out.is_empty() {
+            let lock = match values.clock_lock {
+                Some(_) => " The clock lock is what nvoc last applied.",
+                None => "",
+            };
+            let full = format!("The GPU has all values of this profile.{lock}");
+            return Hint::Match(Brief::new("Active", full));
+        }
+        if !self.can_use(values) {
+            let only = parts(|f| holds(f).is_some()).join(", ");
+            let short = format!("Nothing to fill in. {left_out}");
+            let full = format!("{short} This profile only holds: {only}.");
+            return Hint::Plain(Brief::new(short, full));
+        }
+        let filled = |field| {
+            let shows = |v| match self.edited(field) {
+                true => parse(&self.text(field)) == Ok(v),
+                false => field.is_now(v as f64, gpu),
+            };
+            !self.takes(field) || holds(field).is_none_or(shows)
+        };
+        let filled = Field::ALL.into_iter().all(filled);
+        let (short, mut full) = match differing.len() {
+            0 => ("Partly active".into(), "The GPU has all other values of this profile.".into()),
+            _ if filled => ("Not applied".into(), "The controls show this profile.".into()),
+            1 => ("1 setting differs".into(), String::new()),
+            n => (format!("{n} settings differ"), String::new()),
+        };
+        if !differing.is_empty() {
+            let all = differing.join(", ");
+            full = format!("{full} The GPU differs from this profile in: {all}.");
+        }
+        if differing.contains(&"clock lock") && Field::MaxClock.current(gpu).is_none() {
+            full += " nvoc knows of no clock lock.";
+        }
+        let short = if left_out.is_empty() { short } else { format!("{short}. {left_out}") };
+        let hint = Brief::new(short, format!("{} {left_out}", full.trim_start()).trim_end());
+        if filled && !differing.is_empty() { Hint::Pending(hint) } else { Hint::Plain(hint) }
     }
 
     /// Why the controls do not take a value, if they never do.
@@ -253,10 +292,10 @@ impl Monitor {
     }
 
     /// The parts of a profile that stay out of the controls, by reason.
-    fn left_out(&self, values: &Values) -> Vec<(String, Vec<&'static str>)> {
-        let mut all: Vec<(String, Vec<_>)> = vec![];
+    fn left_out(&self, holds: impl Fn(Field) -> bool) -> Vec<LeftOut> {
+        let mut all: Vec<LeftOut> = vec![];
         for (label, fields) in PARTS {
-            let mut held = fields.iter().filter(|&&f| number(values, f).is_some());
+            let mut held = fields.iter().filter(|&&f| holds(f));
             let Some(why) = held.find_map(|&f| self.why_out(f)) else { continue };
             match all.iter_mut().find(|(w, _)| *w == why) {
                 Some((_, labels)) => labels.push(label),
@@ -271,13 +310,13 @@ impl Monitor {
         Field::ALL.into_iter().any(|f| number(values, f).is_some() && self.takes(f))
     }
 
-    /// Whether Load would fill in anything. Otherwise it would only drop the edits.
-    pub fn can_load(&self) -> bool {
+    /// Whether it would fill in anything. Otherwise it would only drop the edits.
+    pub(super) fn can_load(&self) -> bool {
         self.can_file() && self.picked().is_some_and(|p| self.can_use(&p.settings))
     }
 
     /// Fills in the controls. The values are checked like typed ones, and Apply sends all of them.
-    pub fn load(&mut self) {
+    pub(super) fn load(&mut self) {
         let (Some(target), Some(profile), true) =
             (self.target(), self.picked().cloned(), self.can_load())
         else {
@@ -285,7 +324,7 @@ impl Monitor {
         };
         let Profile { name, settings } = profile;
         // Whatever cannot be sent to this GPU stays out of the controls.
-        let left_out = self.left_out(&settings);
+        let left_out = self.left_out(|f| number(&settings, f).is_some());
         let taken = |field| number(&settings, field).filter(|_| self.takes(field));
         let settings = Values {
             xbar_offset_mhz: taken(Field::Xbar),
@@ -303,24 +342,20 @@ impl Monitor {
         if let Some(what) = unstable {
             detail.push(format!("A {what} may be unstable without its clock lock."));
         }
-        for (why, parts) in &left_out {
-            detail.push(format!("Left out, since {why}: {}.", parts.join(", ")));
-        }
         detail.push("This did not change the GPU.".into());
         if before.is_some_and(|e| !e.is_empty()) {
             detail.push("It replaced your changes that were not applied.".into());
+        }
+        if !left_out.is_empty() {
+            detail.push(left_out_text(&left_out));
         }
         let mut missing = self.missing(&settings);
         missing.retain(|part| !left_out.iter().any(|(_, parts)| parts.contains(part)));
         if !missing.is_empty() {
             detail.push(format!("Not in it, so left alone: {}.", missing.join(", ")));
         }
-        let severity = if unstable.is_some() || !left_out.is_empty() {
-            Severity::Warning
-        } else {
-            Severity::Info
-        };
-        let title = format!("“{name}” was loaded into the controls");
+        let severity = if unstable.is_some() { Severity::Warning } else { Severity::Info };
+        let title = format!("“{name}” was filled in");
         let message = Message::new(severity, title, detail.join(" "));
         self.post_about(&target, What::Load(message));
     }
@@ -362,8 +397,8 @@ impl Monitor {
                 }
                 if unlocked {
                     detail.push(
-                        "nvoc last unlocked the clocks. A profile cannot store that, so loading \
-                         it will not unlock them."
+                        "nvoc last unlocked the clocks. A profile cannot store that, so it will \
+                         not unlock them."
                             .into(),
                     );
                 }
@@ -403,21 +438,21 @@ impl Monitor {
     fn question(&self, target: Target, title: String, detail: &str) -> Question {
         let whose = self.label_of(&target).map(|l| format!("For {l}.\n")).unwrap_or_default();
         let detail = format!("{whose}{detail}").trim_end().into();
-        Question { target, title, detail, experimental: false }
+        Question { target, title, lines: vec![], detail, experimental: false }
     }
 
-    pub fn delete_question(&self) -> Option<(Question, Edit)> {
-        let Profile { name, settings } = self.picked().filter(|_| self.can_file())?;
+    pub fn delete_question(&self, name: &Name) -> Option<(Question, Edit)> {
+        let Profile { name, settings } = self.find(name).filter(|_| self.can_file())?;
         let holds = describe(settings);
         let detail = format!("It holds: {holds}.\nThis does not change the GPU or the controls.");
         let question = self.question(self.target()?, format!("Delete “{name}”?"), &detail);
         Some((question, Edit::Delete(name.clone())))
     }
 
-    /// Asks for another name for the one that is returned.
-    pub fn rename_question(&self) -> Option<(Question, Name)> {
-        let Profile { name, .. } = self.picked().filter(|_| self.can_file())?;
-        Some((self.question(self.target()?, format!("Rename “{name}”"), ""), name.clone()))
+    /// Asks for another name.
+    pub fn rename_question(&self, name: &Name) -> Option<Question> {
+        self.find(name).filter(|_| self.can_file())?;
+        Some(self.question(self.target()?, format!("Rename “{name}”"), ""))
     }
 
     /// Whether a change of the profiles may start. The caller makes it and reports to
@@ -441,6 +476,7 @@ impl Monitor {
         list: Result<Vec<Profile>, Error>,
     ) -> Option<(Question, Edit)> {
         self.filing = false;
+        let picked = self.shelves.get(gpu.uuid()).and_then(|s| s.picked.clone());
         self.shelve(gpu, list);
         let shelf = self.shelves.get_mut(gpu.uuid())?;
         if let (Edit::Save(profile), Err(Error::Taken)) = (&edit, &result) {
@@ -468,10 +504,12 @@ impl Monitor {
                     Edit::Rename(from, to) => format!("“{from}” was renamed to “{to}”"),
                     _ => format!("“{name}” was {done}"),
                 };
+                // Rename and Delete can be about another one.
                 shelf.picked = match edit {
                     Edit::Save(p) | Edit::Replace(p) => Some(p.name),
-                    Edit::Rename(_, to) => Some(to),
-                    Edit::Delete(_) => None,
+                    Edit::Rename(from, to) if picked.as_ref() == Some(&from) => Some(to),
+                    Edit::Delete(name) => picked.filter(|p| *p != name),
+                    Edit::Rename(..) => picked,
                 };
                 self.post_note(gpu, Message::new(Severity::Success, title, ""));
             }

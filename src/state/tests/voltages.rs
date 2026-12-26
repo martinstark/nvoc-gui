@@ -1,6 +1,6 @@
 use super::{
-    edit::{set, settings},
-    experimental::{self, FEATURES, hint, line, lines, run_on, shelve, told},
+    edit::{set, settings, watts},
+    experimental::{self, FEATURES, choose, hint, line, lines, run_on, shelve, told},
     profiles::{again, marked},
     *,
 };
@@ -172,23 +172,151 @@ fn switching_on_says_how_far_the_voltages_go() {
     assert!(!detail(&card(0, "a"), &[]).contains("voltage"));
 }
 
+/// The lines of the question before a reset, and what else it says.
+fn asked(on: bool, gpu: &str) -> (Vec<String>, String) {
+    let Question { lines, detail, .. } = with(on, &[gpu]).reset_question().unwrap();
+    (lines, detail)
+}
+
+const PLAIN: [&str; 3] = [
+    "Core offset +150 → 0 MHz",
+    "Memory offset +1000 → 0 MHz",
+    "Clock lock 200–2860 MHz → unlocked",
+];
+
+#[test]
+fn a_reset_lists_what_it_changes_in_the_order_of_the_rows() {
+    let tuned = set(&set(&card(0, "a"), "gpu_offset_mhz", "856"), "power_limit_w", "600");
+    let tuned = set(&tuned, "sys_offset_mhz", "-20");
+    let all = [
+        "Core offset +856 → 0 MHz",
+        "Memory offset +1000 → 0 MHz",
+        "Power limit 105% (600 W) → 100% (575 W)",
+        "Clock lock 200–2860 MHz → unlocked",
+        "XBAR offset +100 → 0 MHz",
+        "XBAR voltage +10 → 0 mV",
+        "SYS offset -20 → 0 MHz",
+        "SYS voltage -5 → 0 mV",
+    ];
+    assert_eq!(asked(true, &tuned), (all.map(str::to_owned).to_vec(), String::new()));
+    let kept = "XBAR offset (+100 MHz), XBAR voltage (+10 mV), SYS offset (-20 MHz) and SYS \
+                voltage (-5 mV) stay, Experimental OC is off.";
+    assert_eq!(
+        asked(false, &tuned),
+        (all[..4].iter().map(|l| l.to_string()).collect(), kept.into())
+    );
+    // Only what is not at stock.
+    let (lines, _) = asked(true, &card(0, "a"));
+    assert_eq!(lines, [&PLAIN[..], &[all[4], all[5], all[7]]].concat());
+    // Watts that no percentage gives.
+    let (lines, _) = asked(false, &set(&card(0, "a"), "power_limit_w", "null"));
+    assert_eq!(lines, PLAIN);
+    let odd = set(&set(&card(0, "a"), "power_limit_w", "null"), "power_limit_percent", "90");
+    assert_eq!(asked(false, &odd).0[2], "Power limit 90% → 100% (575 W)");
+    let odd = set(&odd, "power_default_w", "null");
+    assert_eq!(asked(false, &odd).0[2], "Power limit 90% → 100%");
+
+    // Reset is about watts, not about what they are rounded to.
+    let odd = watts(&stock(&card(0, "a")), 577, [400, 575, 600]);
+    assert_eq!(asked(false, &odd).0, ["Power limit 577 W → 100% (575 W)"]);
+    for (now, line) in [(75, None), (74, Some("Power limit 99% (74 W) → 100% (75 W)"))] {
+        let low = watts(&stock(&card(0, "a")), now, [50, 75, 80]);
+        assert_eq!(asked(false, &low).0, line.into_iter().collect::<Vec<_>>());
+    }
+
+    let (lines, detail) = asked(true, &fractional());
+    let fractions =
+        ["XBAR offset +12.5 → 0 MHz", "XBAR voltage +12.5 → 0 mV", "SYS voltage -0.5 → 0 mV"];
+    assert_eq!((&lines[3..], detail.as_str()), (&fractions.map(str::to_owned)[..], ""));
+}
+
+/// `gpu` without any tuning.
+fn stock(gpu: &str) -> String {
+    let zero = ["gpu_offset_mhz", "mem_offset_mhz", "xbar_offset_mhz", "sys_offset_mhz"];
+    let zero = zero.into_iter().chain(["xbar_msvdd_offset_mv", "sys_msvdd_offset_mv"]);
+    let gpu = zero.fold(gpu.to_owned(), |gpu, key| set(&gpu, key, "0"));
+    set(&gpu, "gpu_clock_lock", r#"{"state":"unlocked"}"#)
+}
+
+#[test]
+fn a_reset_that_changes_nothing_says_so() {
+    let nothing = "Nothing to reset, the clocks are unlocked anyway.";
+    for on in [true, false] {
+        assert_eq!(asked(on, &stock(&card(0, "a"))), (vec![], nothing.into()));
+        // Nobody knows whether they are locked.
+        for lock in [r#"{"state":"unknown"}"#, "null"] {
+            let gpu = set(&stock(&card(0, "a")), "gpu_clock_lock", lock);
+            assert_eq!(asked(on, &gpu), (vec!["Clock lock → unlocked".into()], String::new()));
+        }
+    }
+    // Only this is true then.
+    let mut m = with(true, &[&stock(&card(0, "a"))]);
+    m.edit(Field::Core, "10");
+    let Question { lines, detail, .. } = m.reset_question().unwrap();
+    assert_eq!(
+        (lines.len(), detail.as_str()),
+        (0, "Nothing to reset, but unapplied changes are dropped.")
+    );
+
+    let gpu = set(&stock(&card(0, "a")), "xbar_msvdd_offset_mv", "7");
+    let kept = format!("{nothing} XBAR voltage (+7 mV) stays, Experimental OC is off.");
+    assert_eq!(asked(false, &gpu), (vec![], kept));
+}
+
+#[test]
+fn a_reset_claims_no_value_that_nobody_can_read() {
+    let unread = ["gpu_offset_mhz", "mem_offset_mhz", "power_limit_w", "power_limit_percent"];
+    let gpu = unread.into_iter().fold(card(0, "a"), |gpu, key| set(&gpu, key, "null"));
+    let gpu = set(&gpu, "gpu_clock_lock", "null");
+    let expected = [
+        "Core offset → 0 MHz",
+        "Memory offset → 0 MHz",
+        "Power limit → 100% (575 W)",
+        "Clock lock → unlocked",
+    ];
+    assert_eq!(asked(false, &gpu).0, expected);
+    let gpu = set(&gpu, "xbar_msvdd_offset_mv", "null");
+    let (lines, detail) = asked(true, &gpu);
+    assert_eq!(lines[4..], ["XBAR offset +100 → 0 MHz", "SYS voltage -5 → 0 mV"]);
+    assert_eq!(detail, "");
+}
+
 #[test]
 fn a_reset_does_not_promise_a_voltage_that_nvoc_cannot_write() {
-    let detail = |on, gpu: &str| with(on, &[gpu]).reset_question().unwrap().detail;
-    let common = "This clears the locked clocks, the core and memory offsets, the power limit, the \
-                  XBAR and SYS offsets and the XBAR";
-    assert_eq!(detail(true, &card(0, "a")), format!("{common} and SYS voltages."));
-    assert_eq!(detail(true, &fixed("0")), format!("{common} voltage."));
-    let left = "nvoc cannot change the SYS voltage (-5 mV) on this card.";
-    assert_eq!(detail(true, &fixed("-5")), format!("{common} voltage. {left}"));
-    let kept = detail(false, &card(0, "a"));
-    let all = "The XBAR offset (+100 MHz), XBAR voltage (+10 mV) and SYS voltage (-5 mV) stay as \
-               they are. To clear them too, switch on Experimental OC.";
-    assert!(kept.ends_with(all), "{kept}");
-    let kept = detail(false, &fixed("-5"));
-    let some = "The XBAR offset (+100 MHz) and XBAR voltage (+10 mV) stay as they are. To clear \
-                them too, switch on Experimental OC.";
-    assert!(kept.ends_with(&format!("{some} {left}")), "{kept}");
+    let (lines, detail) = asked(true, &fixed("0"));
+    assert_eq!((lines.len(), detail.as_str()), (5, ""));
+    let left = "SYS voltage (-5 mV) stays, nvoc cannot change it on this card.";
+    let (lines, detail) = asked(true, &fixed("-5"));
+    assert_eq!((lines.len(), detail.as_str()), (5, left));
+    assert!(!lines.iter().any(|l| l.starts_with("SYS voltage")));
+    let both = ["xbar_msvdd_offset_min_mv", "xbar_msvdd_offset_max_mv"];
+    let both = both.iter().fold(fixed("-5"), |gpu, key| set(&gpu, key, "null"));
+    let left_both = "XBAR voltage (+10 mV) and SYS voltage (-5 mV) stay, nvoc cannot change them on \
+                     this card.";
+    assert_eq!(asked(true, &both).1, left_both);
+    let (lines, detail) = asked(false, &fixed("-5"));
+    let some = "XBAR offset (+100 MHz) and XBAR voltage (+10 mV) stay, Experimental OC is off.";
+    assert_eq!((lines.len(), detail), (3, format!("{some} {left}")));
+}
+
+#[test]
+fn an_open_question_follows_the_readings_of_its_gpu() {
+    let mut m = on();
+    let first = m.reset_question().unwrap();
+    assert_eq!(m.renewed(&first).as_ref(), Some(&first));
+    // Another tool changed something meanwhile.
+    m.record(info(&[&set(&card(0, "a"), "gpu_offset_mhz", "0"), &card(1, "b")]), poll(2));
+    let now = m.renewed(&first).unwrap();
+    assert_eq!((now.lines.len() + 1, &now.lines[..]), (first.lines.len(), &first.lines[1..]));
+    // Without a reading it keeps what it says, and so it does for anything else.
+    m.record(failed(), poll(3));
+    assert_eq!(m.renewed(&first), None);
+    m.record(info(&[&card(0, "a"), &card(1, "b")]), poll(4));
+    m.select(GpuId::Uuid("GPU-b".into()));
+    assert_eq!(m.renewed(&first), None);
+    m.select(GpuId::Uuid("GPU-a".into()));
+    m.set_experimental(false);
+    assert_eq!(m.renewed(&first), None);
 }
 
 #[test]
@@ -251,7 +379,14 @@ fn profiles_hold_the_voltages() {
     m.load();
     let sent = settings(&m).unwrap();
     assert_eq!((sent.xbar_mv, sent.sys_mv), (Some(20), Some(-20)));
-    assert_eq!(m.profile_hint(), Hint::Match("The controls show this profile.".into()));
+    let hint = |m: &Monitor| match m.profile_hint() {
+        Hint::Pending(text) => (true, text.short, text.full),
+        Hint::Plain(text) => (false, text.short, text.full),
+        hint => panic!("{hint:?}"),
+    };
+    let differs = "The GPU differs from this profile in: clock lock, XBAR offset, XBAR voltage";
+    let full = format!("The controls show this profile. {differs}, SYS voltage.");
+    assert_eq!(hint(&m), (true, "Not applied".into(), full));
 
     // One of them cannot be written.
     let mut m = with(true, &[&fixed("-5")]);
@@ -262,32 +397,46 @@ fn profiles_hold_the_voltages() {
     m.load();
     let sent = settings(&m).unwrap();
     assert_eq!((sent.xbar_mv, sent.sys_mv), (Some(20), None));
-    let left_out = "Not compared, since nvoc cannot change it on this GPU: SYS voltage.";
-    let full = format!("The controls show the rest of this profile. {left_out}");
-    assert_eq!(m.profile_hint(), Hint::Plain(Brief::new(left_out, full)));
+    let left_out = "SYS voltage left out, nvoc cannot change it on this GPU.";
+    let full = format!("The controls show this profile. {differs}. {left_out}");
+    assert_eq!(hint(&m), (true, format!("Not applied. {left_out}"), full));
     m.edit(Field::XbarVolts, "0");
-    let short = "Differs in: XBAR voltage. Not compared: SYS voltage.";
-    let full = format!("The controls differ from this profile in: XBAR voltage. {left_out}");
-    assert_eq!(m.profile_hint(), Hint::Plain(Brief::new(short, full)));
+    let full = format!("{differs}. {left_out}");
+    assert_eq!(hint(&m), (false, format!("3 settings differ. {left_out}"), full));
     let detail = told(&m).2;
-    let left_out = "Left out, since nvoc cannot change it on this GPU: SYS voltage.";
     assert!(detail.contains(left_out), "{detail}");
+    // The rest is there, and then all of it, even if nvoc could not write that.
+    let there = Values { sys_voltage_mv: Some(-6), ..SAME };
+    shelve(&mut m, there);
+    let full = format!("The GPU has all other values of this profile. {left_out}");
+    assert_eq!(hint(&m), (false, format!("Partly active. {left_out}"), full));
+    shelve(&mut m, SAME);
+    assert!(matches!(m.profile_hint(), Hint::Match(t) if t.short == "Active"));
 
     // This nvoc does not have them, and cannot read the offset.
     let mut m = Monitor::new(true);
     m.record(info(&[&set(&card(0, "a"), "xbar_offset_mhz", "null")]), poll(1));
     m.record_check(capabilities(&FEATURES), at(1));
     shelve(&mut m, PROFILE);
-    assert!(matches!(m.profile_hint(), Hint::Plain(t) if t.short.ends_with(
-        "Not compared: XBAR offset, XBAR voltage, SYS voltage.") && t.full.contains(
-        "cannot change it on this GPU: XBAR offset. Not compared, since this nvoc lacks support: XBAR voltage")));
+    let expected = "XBAR offset left out, nvoc cannot change it on this GPU. XBAR voltage and SYS \
+                    voltage left out, this nvoc lacks support.";
+    assert_eq!(hint(&m).1, format!("1 setting differs. {expected}"));
     m.load();
     let detail = told(&m).2;
-    let expected = "Left out, since nvoc cannot change it on this GPU: XBAR offset. Left out, \
-                    since this nvoc lacks support: XBAR voltage, SYS voltage.";
     assert!(detail.contains(expected), "{detail}");
     let clocks = Settings { clocks_mhz: Some((200, 2800)), ..Settings::default() };
     assert_eq!(settings(&m), Some(clocks));
+}
+
+#[test]
+fn what_is_left_out_of_a_profile_is_listed() {
+    let unread = ["xbar_offset_mhz", "xbar_msvdd_offset_mv", "sys_msvdd_offset_mv"];
+    let gpu = unread.iter().fold(card(0, "a"), |gpu, key| set(&gpu, key, "null"));
+    let mut m = with(true, &[&gpu]);
+    choose(&mut m, PROFILE);
+    let expected = "XBAR offset, XBAR voltage and SYS voltage left out, nvoc cannot change them on \
+                    this GPU.";
+    assert!(told(&m).2.contains(expected), "{}", told(&m).2);
 }
 
 #[test]
@@ -328,16 +477,21 @@ fn amber_is_what_is_sent_whatever_is_done() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
         (seed >> 33) as usize % below
     };
-    let texts = ["0", "10", "-5", "100", "150", "200", "2860", "51", "-51", "9999", "", "x"];
+    let texts =
+        ["0", "10", "-5", "100", "150", "200", "2860", "51", "-51", "9999", "", "x", "92", "93"];
     let cards = [
         card(0, "a"),
         fixed("-5"),
         set(&card(0, "a"), "xbar_offset_mhz", "null"),
         fractional(),
         set(&card(0, "a"), "sys_msvdd_offset_mv", "80"),
+        // No percentage gives these watts, and two give those.
+        watts(&card(0, "a"), 577, [400, 575, 600]),
+        watts(&card(0, "a"), 69, [50, 75, 80]),
     ];
     let mut m = on();
-    let (mut applied, mut wrong, mut unchanged) = (0, 0, 0);
+    let (mut applied, mut wrong, mut unchanged, mut filled) = (0, 0, 0, 0);
+    let mut limits = [0; 2];
     for i in 0..5000 {
         let field = Field::ALL[random(Field::ALL.len())];
         match random(40) {
@@ -345,14 +499,43 @@ fn amber_is_what_is_sent_whatever_is_done() {
             1 => drop(m.set_experimental(!m.experimental)),
             2 => m.record(info(&[&cards[random(cards.len())], &card(1, "b")]), poll(i + 2)),
             3 | 18 => {
-                shelve(&mut m, [PROFILE, SAME][random(2)]);
-                m.load();
+                let power_limit_percent = [None, Some(93), Some(100)][random(3)];
+                let chosen = Values { power_limit_percent, ..[PROFILE, SAME][random(2)] };
+                choose(&mut m, chosen);
+                filled += usize::from(m.can_discard());
+                // Only what the controls take, and the hint knows whether that is all of it.
+                let wanted = [
+                    (Field::Power, chosen.power_limit_percent),
+                    (Field::MaxClock, chosen.clock_lock.map(|c| c.max_mhz)),
+                    (Field::Xbar, chosen.xbar_offset_mhz),
+                    (Field::XbarVolts, chosen.xbar_voltage_mv),
+                    (Field::SysVolts, chosen.sys_voltage_mv),
+                ];
+                for (field, value) in wanted.into_iter().filter(|(f, _)| m.takes(*f)) {
+                    let Some(value) = value else { continue };
+                    assert_eq!(m.text(field), value.to_string(), "step {i}");
+                }
+                let hint = m.profile_hint();
+                assert_eq!(matches!(hint, Hint::Pending(_)), m.count() > 0, "step {i} {hint:?}");
             }
             4..12 => m.step(field, random(2) == 0),
             12..18 => m.drag(field, random(1001) as f32 / 1000., 332.),
             _ => m.edit(field, texts[random(texts.len())]),
         }
         let [amber, red] = marked(&m);
+        // Amber by what nvoc makes of the percentage that is there to see and sent.
+        if let Some(percent) = settings(&m).and_then(|s| s.power_percent) {
+            assert_eq!(m.text(Field::Power), percent.to_string(), "step {i}");
+            let watts = |w: Option<f64>| w.unwrap() as u32;
+            let gpu = m.gpu().unwrap();
+            let [min, max] = [gpu.power_min_w, gpu.power_max_w].map(watts);
+            let gets = (watts(gpu.power_default_w) * percent / 100).clamp(min, max);
+            let changes = gets != watts(gpu.power_limit_w);
+            assert_eq!(amber.contains(&Row::Slider(Field::Power)), changes, "step {i}");
+            let track = m.slider(Field::Power).unwrap();
+            assert_eq!(track.change().is_some(), changes, "step {i} {track:?}");
+            limits[usize::from(changes)] += 1;
+        }
         match m.change(Act::Apply) {
             Some(change) => {
                 applied += 1;
@@ -374,7 +557,8 @@ fn amber_is_what_is_sent_whatever_is_done() {
         }
         assert!(amber.iter().chain(&red).all(|row| m.rows().contains(row)), "step {i}");
     }
-    assert!(applied > 200 && wrong > 200 && unchanged > 100, "{applied} {wrong} {unchanged}");
+    let counts = [applied / 2, wrong / 2, unchanged, filled];
+    assert!(counts.iter().chain(&limits).all(|&n| n > 100), "{counts:?} {limits:?}");
 }
 
 #[test]
@@ -412,7 +596,7 @@ fn a_fractional_reading_is_shown_as_it_is() {
     for text in ["12.5", " 12.50 ", "+12.5"] {
         m.edit(Field::XbarVolts, text);
         assert!(m.edits().is_none_or(|e| e.is_empty()), "{text}");
-        assert_eq!(m.correction(Field::XbarVolts, text), None);
+        assert_eq!(m.correction(Field::XbarVolts, text, true), None);
     }
     for text in ["12", "13"] {
         m.edit(Field::XbarVolts, text);
@@ -435,8 +619,8 @@ fn an_input_follows_from_one_fraction_to_the_next() {
     let mut m = with(true, &[&fractional()]);
     let next = set(&fractional(), "xbar_msvdd_offset_mv", "13.5");
     m.record(info(&[&next]), poll(2));
-    assert_eq!(m.correction(Field::XbarVolts, "12.5").as_deref(), Some("13.5"));
-    assert_eq!(m.correction(Field::XbarVolts, "13.5"), None);
+    assert_eq!(m.correction(Field::XbarVolts, "12.5", true).as_deref(), Some("13.5"));
+    assert_eq!(m.correction(Field::XbarVolts, "13.5", true), None);
 }
 
 #[test]
@@ -456,7 +640,7 @@ fn a_fractional_reading_is_compared_as_it_is() {
         assert_eq!(noted, risky, "{field:?} {text}");
     }
     let detail = with(false, &[&fractional()]).reset_question().unwrap().detail;
-    let set = "The XBAR offset (+12.5 MHz), XBAR voltage (+12.5 mV) and SYS voltage (-0.5 mV) stay";
+    let set = "XBAR offset (+12.5 MHz), XBAR voltage (+12.5 mV) and SYS voltage (-0.5 mV) stay";
     assert!(detail.contains(set), "{detail}");
 }
 
@@ -482,7 +666,7 @@ fn a_reset_that_leaves_half_a_millivolt_is_mentioned() {
 fn a_profile_leaves_a_fraction_out() {
     let mut m = with(true, &[&fractional()]);
     shelve(&mut m, Values { xbar_offset_mhz: Some(12), ..Values::default() });
-    assert!(matches!(m.profile_hint(), Hint::Plain(t) if t.short == "Differs in: XBAR offset."));
+    assert!(matches!(m.profile_hint(), Hint::Plain(t) if t.short == "1 setting differs"));
     let draft = m.draft().unwrap();
     let v = draft.values;
     assert_eq!((v.xbar_offset_mhz, v.xbar_voltage_mv, v.sys_offset_mhz), (None, None, Some(0)));

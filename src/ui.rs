@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Icon, IconName, InteractiveElementExt, Sizable, StyledExt,
+    ActiveTheme, Icon, IconName, InteractiveElementExt, Sizable, StyledExt, WindowExt,
     dialog::{AlertDialog, DialogDescription, DialogId},
     h_flex,
     input::InputState,
@@ -93,6 +93,8 @@ pub struct App {
     shelf: Entity<profiles::Shelf>,
     /// What the shelf holds.
     names: Vec<Name>,
+    /// Of the button that renames and deletes profiles.
+    more: FocusHandle,
     messages: Messages,
     settings: Settings,
     /// Of everything above the messages, and of the controls while the charts stay.
@@ -100,6 +102,12 @@ pub struct App {
     rows: ScrollHandle,
     /// Of the hints below the settings and the profiles.
     hints: [FocusHandle; Row::ALL.len() + 1],
+    /// Of everything in the same lines. They never have the focus themselves.
+    lines: [FocusHandle; Row::ALL.len() + 1],
+    /// Where the focus was when the window was last drawn, and what scrolled.
+    seen: Option<(Option<WeakFocusHandle>, [bool; 3])>,
+    /// The line that comes into view, because it got the focus or something else scrolls now.
+    reveal: Option<usize>,
     /// The question before the window closes, while it is open.
     closing: Option<DialogId>,
     poll: Task<()>,
@@ -147,11 +155,15 @@ impl App {
             held: None,
             shelf,
             names: vec![],
+            more: cx.focus_handle(),
             messages: Messages::new(cx),
             settings,
             page: ScrollHandle::new(),
             rows: ScrollHandle::new(),
             hints: std::array::from_fn(|_| cx.focus_handle()),
+            lines: std::array::from_fn(|_| cx.focus_handle()),
+            seen: None,
+            reveal: None,
             closing: None,
             work: Task::ready(()),
             listing: Task::ready(()),
@@ -224,7 +236,7 @@ impl App {
                             .flex_none()
                             .gap_2()
                             .children(beside)
-                            .child(self.settings_button(cx)),
+                            .child(self.settings_button(window, cx)),
                     ),
             )
             .children(below)
@@ -382,13 +394,15 @@ async fn poll(client: Client, app: WeakEntity<App>, cx: &mut AsyncWindowContext)
 }
 
 /// Asks something. In a small window everything between the title and the buttons scrolls, and
-/// what one has to fill in comes first.
+/// what one has to fill in comes first. So it does if there are `lines` with facts to go through.
 fn dialog(
     alert: AlertDialog,
     title: &str,
+    lines: &[String],
     detail: &str,
     form: Option<AnyElement>,
     window: &Window,
+    cx: &gpui::App,
 ) -> AlertDialog {
     let detail = SharedString::from(detail.to_owned());
     let alert = alert
@@ -397,11 +411,26 @@ fn dialog(
         .title(SharedString::from(title.to_owned()))
         .confirm();
     let layout = Layout::of(window);
-    if layout.narrow || layout.low {
-        alert.child(v_flex().gap_2().children(form).child(DialogDescription::new().child(detail)))
-    } else {
-        alert.description(detail).children(form)
+    if !(layout.narrow || layout.low || !lines.is_empty()) {
+        return alert.description(detail).children(form);
     }
+    let line = |(i, line): (usize, &String)| {
+        let line = SharedString::from(line.clone());
+        div().id(i).role(Role::ListItem).aria_label(line.clone()).child(line)
+    };
+    let lines = (!lines.is_empty()).then(|| {
+        v_flex()
+            .id("lines")
+            .role(Role::List)
+            .gap_0p5()
+            .text_sm()
+            .text_color(cx.theme().foreground)
+            .children(lines.iter().enumerate().map(line))
+    });
+    // Screen readers find it as a text of its own.
+    let detail =
+        (!detail.is_empty()).then(|| DialogDescription::new().child(text!(id = "detail", detail)));
+    alert.child(v_flex().gap_2().children(form).children(lines).children(detail))
 }
 
 fn label(text: &'static str, cx: &gpui::App) -> Div {
@@ -460,6 +489,11 @@ impl Render for App {
         self.drawn = true;
         let now = now();
         let layout = Layout::of(window);
+        if window.has_active_dialog(cx) {
+            // It would lie on top of that.
+            self.close_menu(window, cx);
+        }
+        self.follow_focus(&layout, window, cx);
         let page = v_flex().flex_1().p_4().gap_3().child(self.header(window, cx));
         // Then only the controls scroll.
         let still = self.monitor.has_readings() && layout.columns.is_some_and(|c| c.still);

@@ -358,6 +358,15 @@ impl Monitor {
     }
 }
 
+/// "a, b and c".
+pub(super) fn listed(all: &[impl AsRef<str>]) -> String {
+    let all: Vec<_> = all.iter().map(AsRef::as_ref).collect();
+    match &all[..] {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => all.concat(),
+    }
+}
+
 pub(super) fn sentence(text: &str) -> String {
     if text.ends_with(['.', '!', '?']) { text.into() } else { format!("{text}.") }
 }

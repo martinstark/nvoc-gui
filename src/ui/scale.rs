@@ -2,7 +2,7 @@
 //! window from its font size, so all lengths in rems follow.
 
 use gpui::{App, Pixels, Rems, Size, Window, px, rems, size};
-use gpui_component::Theme;
+use gpui_component::{ActiveTheme, Theme, red_800};
 
 use crate::settings::UiScale;
 
@@ -27,6 +27,10 @@ pub fn apply(scale: UiScale, cx: &mut App) {
 pub fn follow_system_appearance(window: &mut Window, cx: &mut App) {
     let factor = Theme::global(cx).font_size.as_f32() / REM;
     Theme::sync_system_appearance(Some(window), cx);
+    if !cx.theme().is_dark() {
+        // The red of the theme is too light for text on a red button.
+        Theme::global_mut(cx).button_danger_foreground = red_800();
+    }
     set(factor, cx);
 }
 

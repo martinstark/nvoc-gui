@@ -1,8 +1,9 @@
-use std::{rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Disableable, FocusableExt, StyledExt, WindowExt, amber_500, amber_600, amber_700,
+    ActiveTheme, Disableable, ElementExt, FocusableExt, StyledExt, WindowExt, amber_500, amber_600,
+    amber_700,
     button::{Button, ButtonVariant, ButtonVariants},
     dialog::DialogId,
     h_flex,
@@ -15,14 +16,14 @@ use super::{
     App,
     brief::{explain, explained, is_cut, width},
     dialog,
-    layout::{INPUT, Layout, NAME, UNIT},
+    layout::{INPUT, Layout, NAME, UNIT, shift},
     now,
     scale::{dp, dp_px},
     track,
 };
 use crate::{
     nvoc::Ending,
-    state::{Act, Field, Hint, Job, Press, Question, Row, Setting, Track},
+    state::{Act, Field, Hint, Job, Monitor, Press, Question, Row, Setting, Track},
 };
 
 /// How often to look whether a write has ended.
@@ -128,7 +129,7 @@ impl App {
             let focused = input.focus_handle(cx).is_focused(window);
             let edited = self.monitor.edited(*field);
             let was_edited = std::mem::replace(&mut self.edited[*field as usize], edited);
-            let correction = self.monitor.correction(*field, &text);
+            let correction = self.monitor.correction(*field, &text, focused);
             let renewed = correction.is_some() || (was_edited && !edited);
             if let Some(correction) = correction {
                 let all = focused && !text.is_empty() && selected == (0..text.len());
@@ -167,8 +168,10 @@ impl App {
                 self.start(job, window, cx);
             }
             Some(Press::Ask(question)) => {
-                let asked = question.clone();
-                Self::ask(question, "Reset", window, cx, move |app, window, cx| {
+                let (asked, first) = (question.clone(), question.clone());
+                // The lines follow the readings, since a reset clears what is set by then.
+                let renewed = move |monitor: &Monitor| monitor.renewed(&first);
+                Self::ask(question, "Reset", renewed, window, cx, move |app, window, cx| {
                     let job = app.monitor.begin_reset(&asked, now());
                     app.start(job, window, cx);
                 });
@@ -219,18 +222,25 @@ impl App {
         self.changed(window, cx);
     }
 
-    /// Before something is lost.
+    /// Before something is lost. `renewed` is what it says after another reading, if anything.
     pub(super) fn ask(
         question: Question,
         yes: &'static str,
+        renewed: impl Fn(&Monitor) -> Option<Question> + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
         then: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let (app, then) = (cx.weak_entity(), Rc::new(then));
-        window.open_alert_dialog(cx, move |alert, window, _| {
+        let question = RefCell::new(question);
+        window.open_alert_dialog(cx, move |alert, window, cx| {
             let (app, then) = (app.clone(), then.clone());
-            dialog(alert, &question.title, &question.detail, None, window)
+            let mut question = question.borrow_mut();
+            if let Some(now) = app.upgrade().and_then(|app| renewed(&app.read(cx).monitor)) {
+                *question = now;
+            }
+            let Question { title, lines, detail, .. } = &*question;
+            dialog(alert, title, lines, detail, None, window, cx)
                 .ok_text(yes)
                 .ok_variant(ButtonVariant::Danger)
                 .on_ok(move |_, window, cx| {
@@ -262,9 +272,9 @@ impl App {
         cx: &mut Context<Self>,
     ) -> DialogId {
         let app = cx.weak_entity();
-        window.open_alert_dialog(cx, move |alert, window, _| {
+        window.open_alert_dialog(cx, move |alert, window, cx| {
             let app = app.clone();
-            dialog(alert, &question.title, &question.detail, None, window)
+            dialog(alert, &question.title, &[], &question.detail, None, window, cx)
                 .ok_text("Close anyway")
                 .cancel_text("Keep open")
                 .on_ok({
@@ -288,6 +298,48 @@ impl App {
             .px_3()
             .child(self.profiles(window, cx))
             .children(self.monitor.settings().map(|(row, now)| self.row(row, now, window, cx)))
+    }
+
+    /// Finds out whether a line has to come into view.
+    pub(super) fn follow_focus(&mut self, layout: &Layout, window: &Window, cx: &gpui::App) {
+        let focus = window.focused(cx).map(|focus| focus.downgrade());
+        let still = layout.columns.is_some_and(|c| c.still);
+        let scrolls = [layout.columns.is_some(), still, layout.low];
+        let (before, scrolled) = self.seen.replace((focus.clone(), scrolls)).unwrap_or_default();
+        let tab = focus != before && window.last_input_was_keyboard();
+        let with_focus = || self.lines.iter().position(|line| line.contains_focused(window, cx));
+        self.reveal = if tab || scrolls != scrolled { with_focus() } else { None };
+    }
+
+    /// Tab itself brings only the control into view, not its name and the hint.
+    pub(super) fn followed(
+        &self,
+        i: usize,
+        line: impl IntoElement,
+        window: &Window,
+    ) -> impl IntoElement {
+        let still = Layout::of(window).columns.is_some_and(|c| c.still);
+        let scroll = if still { &self.rows } else { &self.page }.clone();
+        let reveal = move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::App| {
+            window.defer(cx, move |window, _| {
+                let view = scroll.bounds();
+                let by = shift((bounds.top(), bounds.bottom()), (view.top(), view.bottom()));
+                if by != px(0.) {
+                    let mut to = scroll.offset();
+                    to.y = (to.y + by).clamp(-scroll.max_offset().y, px(0.));
+                    scroll.set_offset(to);
+                    window.refresh();
+                }
+            });
+        };
+        // A click beside the controls leaves the focus where it is.
+        let line = div()
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .child(line);
+        div()
+            .track_focus(&self.lines[i])
+            .when(self.reveal == Some(i), |this| this.on_prepaint(reveal))
+            .child(line)
     }
 
     fn row(
@@ -352,8 +404,8 @@ impl App {
                     .child(unit(Field::MaxClock.unit()))
             }
         };
-        let focus = &self.hints[Row::ALL.iter().position(|r| *r == row).unwrap_or_default()];
-        line(setting, control, hint, focus, window, cx)
+        let i = Row::ALL.iter().position(|r| *r == row).unwrap_or_default();
+        self.followed(i, line(setting, control, hint, &self.hints[i], window, cx), window)
     }
 
     /// Shows by its colour that the value differs, also with the focus.

@@ -275,62 +275,53 @@ fn a_higher_offset_without_the_clock_lock_is_mentioned() {
 }
 
 #[test]
-fn a_reset_says_what_it_does_with_the_offsets() {
-    let m = on();
-    let question = m.reset_question().unwrap();
-    assert!(question.experimental);
-    let all = "This clears the locked clocks, the core and memory offsets, the power limit, the \
-               XBAR and SYS offsets and the XBAR and SYS voltages.";
-    assert_eq!(question.detail, all);
-    assert_eq!(line(&m, Act::Reset), "reset -d GPU-a --experimental --json");
-
+fn an_ordinary_reset_says_which_offsets_stay() {
     let detail = |gpu: &str| {
         let m = with(false, &[gpu]);
         let question = m.reset_question().unwrap();
         assert!(!question.experimental && !sends_any(&m));
+        assert!(!question.lines.iter().any(|l| l.contains("XBAR") || l.contains("SYS")));
         question.detail
     };
-    let expected = "This clears the locked clocks, the core and memory offsets and the power limit of this GPU. \
-                    The XBAR offset (+100 MHz) stays as it is. To clear it too, switch on \
-                    Experimental OC.";
-    assert_eq!(detail(&card(0, "a")), expected);
+    let off = "Experimental OC is off.";
+    assert_eq!(detail(&card(0, "a")), format!("XBAR offset (+100 MHz) stays, {off}"));
     let zero = set(&card(0, "a"), "xbar_offset_mhz", "0");
-    let plain = "This clears the locked clocks, the core and memory offsets and the power limit of this GPU.";
-    assert_eq!(detail(&zero), plain);
-    let null = format!("{plain} XBAR and SYS settings are not touched.");
+    assert_eq!(detail(&zero), "");
+    let null = "XBAR and SYS are not touched.";
     assert_eq!(detail(&set(&zero, "xbar_offset_mhz", "null")), null);
     assert_eq!(detail(&gpu(0, "a")), null);
-    let half = detail(&set(&card(0, "a"), "sys_offset_mhz", "null"));
-    assert!(half.contains("The XBAR offset (+100 MHz) stays as it is."), "{half}");
-    assert!(half.ends_with("Other XBAR and SYS settings are not touched either."), "{half}");
+    let half = "Other XBAR and SYS settings are not touched.";
+    let expected = format!("XBAR offset (+100 MHz) stays, {off} {half}");
+    assert_eq!(detail(&set(&card(0, "a"), "sys_offset_mhz", "null")), expected);
     let both = set(&card(0, "a"), "sys_offset_mhz", "-20");
     let both = set(&both, "sys_msvdd_offset_mv", "25");
-    let expected = "The XBAR offset (+100 MHz), SYS offset (-20 MHz) and SYS voltage \
-                    (+25 mV) stay as they are. To clear them too,";
-    assert!(detail(&both).contains(expected), "{}", detail(&both));
+    let all = "XBAR offset (+100 MHz), SYS offset (-20 MHz) and SYS voltage (+25 mV) stay";
+    assert_eq!(detail(&both), format!("{all}, {off}"));
 }
 
 #[test]
 fn an_experimental_reset_promises_only_what_can_be_read() {
-    let detail = |changes: &[(&str, &str)]| {
-        let gpu = changes.iter().fold(card(0, "a"), |gpu, (key, value)| set(&gpu, key, value));
-        with(true, &[&gpu]).reset_question().unwrap().detail
+    let ask = |changes: &[(&str, &str)]| {
+        let gpu = set(&set(&card(0, "a"), "sys_offset_mhz", "-20"), "gpu_offset_mhz", "0");
+        let gpu = changes.iter().fold(gpu, |gpu, (key, value)| set(&gpu, key, value));
+        let m = with(true, &[&gpu]);
+        assert_eq!(line(&m, Act::Reset), "reset -d GPU-a --experimental --json");
+        let Question { lines, detail, experimental, .. } = m.reset_question().unwrap();
+        assert!(experimental);
+        // After the memory offset and the clock lock.
+        (lines[2..].to_vec(), detail)
     };
-    let common = "This clears the locked clocks, the core and memory offsets, the power limit";
-    let (xv, sv) = (("xbar_msvdd_offset_mv", "null"), ("sys_msvdd_offset_mv", "null"));
+    let (xbar, sys) = ("XBAR offset +100 → 0 MHz".to_owned(), "SYS offset -20 → 0 MHz".to_owned());
     let (x, s) = (("xbar_offset_mhz", "null"), ("sys_offset_mhz", "null"));
-    assert_eq!(detail(&[xv, sv]), format!("{common} and the XBAR and SYS offsets."));
-    let one = format!("{common}, the XBAR and SYS offsets and the SYS voltage.");
-    assert_eq!(detail(&[xv]), one);
-    let expected = format!(
-        "{common} and the SYS offset. nvoc cannot read the XBAR offset and may not be able to \
-         clear it. For an ordinary reset, switch off Experimental OC."
-    );
-    assert_eq!(detail(&[x, xv, sv]), expected);
-    let expected = "This clears the locked clocks, the core and memory offsets and the power \
-                    limit. nvoc cannot read the XBAR and SYS offsets and may not be able to \
-                    clear them. For an ordinary reset, switch off Experimental OC.";
-    assert_eq!(detail(&[x, s, xv, sv]), expected);
+    assert_eq!(ask(&[]), (vec![xbar.clone(), sys.clone()], String::new()));
+    let unread = "nvoc cannot read the XBAR offset and may not be able to clear it. For an \
+                  ordinary reset, switch off Experimental OC.";
+    assert_eq!(ask(&[x]), (vec![sys], unread.into()));
+    let unread = unread.replace("XBAR offset", "SYS offset");
+    assert_eq!(ask(&[s]), (vec![xbar], unread));
+    let unread = "nvoc cannot read the XBAR and SYS offsets and may not be able to clear them. For \
+                  an ordinary reset, switch off Experimental OC.";
+    assert_eq!(ask(&[x, s]), (vec![], unread.into()));
 }
 
 #[test]
@@ -339,8 +330,8 @@ fn an_nvoc_without_it_is_not_switched_on_for_a_reset() {
         let mut m = Monitor::new(on);
         m.record(info(&[&card(0, "a")]), poll(1));
         m.record_check(capabilities(&FEATURES[..2]), at(1));
-        let detail = m.reset_question().unwrap().detail;
-        assert!(detail.ends_with("stays as it is. To clear it too, update nvoc."), "{detail}");
+        let expected = "XBAR offset (+100 MHz) stays, this nvoc is too old.";
+        assert_eq!(m.reset_question().unwrap().detail, expected);
     }
 }
 
@@ -540,10 +531,16 @@ fn a_preview_is_out_of_date_after_switching_off() {
     assert!(preview.stale && preview.message.title.starts_with("Out of date"));
 }
 
+/// The only profile, picked but not filled in.
 pub fn shelve(m: &mut Monitor, settings: Values) {
     let name = Name::new("Quiet").unwrap();
     m.shelve(&target("a"), Ok(vec![Profile { name: name.clone(), settings }]));
     m.pick(&name);
+}
+
+pub fn choose(m: &mut Monitor, settings: Values) {
+    shelve(m, settings);
+    m.choose(&Name::new("Quiet").unwrap());
 }
 
 const BOTH: Values = Values {
@@ -583,8 +580,7 @@ fn a_profile_holds_the_offsets_only_while_it_is_on() {
 fn loading_a_profile_with_the_offsets() {
     let mut m = on();
     shelve(&mut m, BOTH);
-    let differs = "Differs in: core offset, clock lock, SYS offset.";
-    assert!(matches!(m.profile_hint(), Hint::Plain(t) if t.short == differs));
+    assert!(matches!(m.profile_hint(), Hint::Plain(t) if t.short == "3 settings differ"));
     m.load();
     let sent = Settings {
         clocks_mhz: Some((200, 2800)),
@@ -594,32 +590,29 @@ fn loading_a_profile_with_the_offsets() {
         ..Settings::default()
     };
     assert_eq!(settings(&m), Some(sent));
-    assert_eq!(m.profile_hint(), Hint::Match("The controls show this profile.".into()));
-    assert_eq!(told(&m).0, Severity::Info);
-
-    // Switching off is no match any more, and says why.
-    m.set_experimental(false);
     let hint = |m: &Monitor| match m.profile_hint() {
-        Hint::Plain(text) => text,
+        Hint::Plain(text) | Hint::Pending(text) => text,
         other => panic!("{other:?}"),
     };
-    let short = "Not compared, since Experimental OC is off: XBAR offset, SYS offset.";
-    assert_eq!(hint(&m).short, short);
+    assert_eq!((hint(&m).short.as_str(), told(&m).0), ("Not applied", Severity::Info));
+
+    // Switching off says what stays out. The GPU has the XBAR offset already.
+    m.set_experimental(false);
+    let off = "SYS left out, Experimental OC is off.";
+    assert_eq!(hint(&m).short, format!("Not applied. {off}"));
 
     let mut m = with(false, &[&card(0, "a")]);
     shelve(&mut m, BOTH);
-    assert_eq!(
-        hint(&m).short,
-        "Differs in: core offset, clock lock. Not compared: XBAR offset, SYS offset."
-    );
+    assert_eq!(hint(&m).short, format!("2 settings differ. {off}"));
     m.load();
     assert_eq!(settings(&m), Some(Settings { xbar_mhz: None, sys_mhz: None, ..sent }));
     assert!(!sends_any(&m));
     let (severity, _, detail) = told(&m);
-    let left_out = "Left out, since Experimental OC is off: XBAR offset, SYS offset.";
-    assert!(severity == Severity::Warning && detail.contains(left_out), "{detail}");
+    // Plain information.
+    let left_out = "This did not change the GPU. XBAR and SYS left out, Experimental OC is off.";
+    assert!(severity == Severity::Info && detail.starts_with(left_out), "{detail}");
     assert!(detail.ends_with("Not in it, so left alone: memory offset, power limit."), "{detail}");
-    assert_eq!(hint(&m).short, short);
+    assert_eq!(hint(&m).short, format!("Not applied. {off}"));
 
     // On, but this card does not say what is set.
     let mut m = with(true, &[&set(&card(0, "a"), "sys_offset_mhz", "null")]);
@@ -627,11 +620,7 @@ fn loading_a_profile_with_the_offsets() {
     m.load();
     assert_eq!(settings(&m), Some(Settings { sys_mhz: None, ..sent }));
     let detail = told(&m).2;
-    assert!(
-        detail.contains("Left out, since nvoc cannot change it on this GPU: SYS offset."),
-        "{detail}"
-    );
-    assert_ne!(m.profile_hint(), Hint::Match("The controls show this profile.".into()));
+    assert!(detail.contains("SYS offset left out, nvoc cannot change it on this GPU."), "{detail}");
 }
 
 #[test]
@@ -641,25 +630,26 @@ fn a_profile_that_fills_in_nothing_cannot_be_loaded() {
     let mut lacking = Monitor::new(true);
     lacking.record(info(&[&card(0, "a")]), poll(1));
     lacking.record_check(capabilities(&FEATURES[..2]), at(1));
-    for (mut m, why) in [
-        (with(false, &[&card(0, "a")]), "Experimental OC is off"),
-        (lacking, "this nvoc lacks support"),
-        (with(true, &[&unread]), "nvoc cannot change it on this GPU"),
+    for (mut m, left_out) in [
+        (with(false, &[&card(0, "a")]), "SYS left out, Experimental OC is off."),
+        (lacking, "SYS offset left out, this nvoc lacks support."),
+        (with(true, &[&unread]), "SYS offset left out, nvoc cannot change it on this GPU."),
     ] {
         m.edit(Field::Core, "160");
         shelve(&mut m, only);
-        let short = format!("Nothing to load, since {why}.");
+        let short = format!("Nothing to fill in. {left_out}");
         let full = format!("{short} This profile only holds: SYS offset.");
         assert_eq!(m.profile_hint(), Hint::Plain(Brief::new(short, full)));
         let before = (m.edits().cloned(), entries(&m));
-        m.load();
+        choose(&mut m, only);
         assert!(!m.can_load() && (m.edits().cloned(), entries(&m)) == before);
+        assert!(m.picked().is_some());
         // With anything else in it, there is something to load.
         shelve(&mut m, Values { core_offset_mhz: Some(-50), ..only });
         assert!(m.can_load());
         m.load();
         let detail = told(&m).2;
-        assert!(detail.contains(&format!("Left out, since {why}: SYS offset.")), "{detail}");
+        assert!(detail.contains(left_out), "{detail}");
     }
     let mut m = on();
     shelve(&mut m, only);

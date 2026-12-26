@@ -97,8 +97,9 @@ impl Field {
         }
     }
 
-    /// What the reading says, as the number to type for it. Only the experimental ones can be
-    /// fractional, and nvoc takes no such number.
+    /// What the reading says, as the number to show for it. Only the experimental ones can be
+    /// fractional, and nvoc takes no such number. The power limit can lie between two percentages,
+    /// so ask `is_now` whether something is set.
     pub(super) fn current(self, gpu: &Gpu) -> Option<f64> {
         match (self, &gpu.gpu_clock_lock) {
             (Self::Core, _) => gpu.gpu_offset_mhz.map(f64::from),
@@ -116,6 +117,36 @@ impl Field {
             (Self::MinClock, Some(ClockLock::Locked { min_mhz, .. })) => Some((*min_mhz).into()),
             (Self::MaxClock, Some(ClockLock::Locked { max_mhz, .. })) => Some((*max_mhz).into()),
             (Self::MinClock | Self::MaxClock, _) => None,
+        }
+    }
+
+    /// The same, but between two percentages if the power limit is.
+    fn exact(self, gpu: &Gpu) -> Option<f64> {
+        match PowerLimits::of(gpu).zip(whole(gpu.power_limit_w)) {
+            Some((limits, watts)) if self == Self::Power && limits.percent(watts).is_none() => {
+                Some(100. * watts as f64 / limits.default as f64)
+            }
+            _ => self.current(gpu),
+        }
+    }
+
+    /// Whether sending `value` would change nothing. For the power limit that is about watts:
+    /// several percentages can give the same, and some watts are given by none.
+    pub(super) fn is_now(self, value: f64, gpu: &Gpu) -> bool {
+        match PowerLimits::of(gpu).zip(whole(gpu.power_limit_w)) {
+            Some((limits, watts)) if self == Self::Power => {
+                let percent = value as i64;
+                limits.range().contains(&percent) && limits.watts(percent) == watts
+            }
+            _ => self.current(gpu) == Some(value),
+        }
+    }
+
+    /// Whether `text` says what is set now, or repeats what is shown for it.
+    fn says_now(self, text: &str, gpu: &Gpu) -> bool {
+        match self.exact(gpu) {
+            Some(now) => number(text, Some(now)).is_some_and(|v| v == now || self.is_now(v, gpu)),
+            None => blank(text),
         }
     }
 
@@ -178,7 +209,10 @@ impl Field {
         let new = self.show(value, gpu);
         let Some(now) = self.current(gpu) else { return new };
         match (self, whole(gpu.power_limit_w)) {
-            // nvoc may have been given watts that no percentage gives.
+            // Another tool may have set watts that no percentage gives.
+            (Self::Power, Some(watts)) if self.exact(gpu) != Some(now) => {
+                format!("{watts} W → {new}")
+            }
             (Self::Power, Some(watts)) => format!("{now}% ({watts} W) → {new}"),
             (Self::Power, None) => format!("{now}% → {new}"),
             _ => format!("{} → {new}", signed(now)),
@@ -324,6 +358,28 @@ impl Row {
         Self::Slider(Field::SysVolts),
     ];
 
+    /// What a reset changes, or nothing if it is at stock.
+    pub(super) fn show_reset(self, gpu: &Gpu) -> Option<String> {
+        let (label, known, change) = match self {
+            Self::Slider(field) => {
+                let stock = field.stock()?;
+                if field.is_now(stock as f64, gpu) {
+                    return None;
+                }
+                (field.label(), field.current(gpu).is_some(), field.show_change(stock, gpu))
+            }
+            Self::Clocks => match &gpu.gpu_clock_lock {
+                Some(ClockLock::Unlocked) => return None,
+                Some(ClockLock::Locked { min_mhz, max_mhz }) => {
+                    ("Clock lock", true, format!("{min_mhz}–{max_mhz} MHz → unlocked"))
+                }
+                Some(ClockLock::Unknown) | None => ("Clock lock", false, "unlocked".into()),
+            },
+        };
+        let arrow = if known { "" } else { "→ " };
+        Some(format!("{label} {arrow}{change}"))
+    }
+
     pub fn fields(&self) -> &[Field] {
         match self {
             Self::Slider(field) => std::slice::from_ref(field),
@@ -393,7 +449,7 @@ impl Edits {
     pub(super) fn settle(&mut self, gpu: &Gpu) {
         for field in Field::ALL.into_iter().filter(|f| !CLOCKS.contains(f)) {
             let edit = &mut self.0[field as usize];
-            *edit = edit.take().filter(|e| e.loaded || !same(&e.text, field.current(gpu)));
+            *edit = edit.take().filter(|e| e.loaded || !field.says_now(&e.text, gpu));
         }
         let none = |&f: &Field| blank(self.get(f).unwrap_or_default()) && f.current(gpu).is_none();
         if CLOCKS.iter().all(none) {
@@ -507,13 +563,6 @@ fn unsent_lock(gpu: &Gpu) -> Brief {
     }
 }
 
-fn same(text: &str, current: Option<f64>) -> bool {
-    match current {
-        Some(_) => number(text, current) == current,
-        None => blank(text),
-    }
-}
-
 fn shown(edits: &Edits, field: Field, gpu: Option<&Gpu>) -> String {
     let current = || gpu.and_then(|g| field.current(g)).map(|v| v.to_string());
     edits.get(field).map(str::to_owned).or_else(current).unwrap_or_default()
@@ -578,8 +627,10 @@ impl Monitor {
     /// Whether this field holds something else than what is set now.
     pub fn differs(&self, field: Field) -> bool {
         let text = self.edits().and_then(|e| e.get(field));
-        let current = || self.gpu().and_then(|gpu| field.current(gpu));
-        text.is_some_and(|text| !same(text, current()))
+        text.is_some_and(|text| match self.gpu() {
+            Some(gpu) => !field.says_now(text, gpu),
+            None => !blank(text),
+        })
     }
 
     /// Moves a slider with the mouse to `at`, from 0 at its low end to 1 at its high one. It is
@@ -591,21 +642,34 @@ impl Monitor {
     }
 
     /// One press of + or -. Stops at the ends of the range, and at whole numbers. From outside
-    /// the range, only the way back to it is open.
+    /// the range, only the way back to it is open. A step from what is set now always leads to
+    /// something else, also where several percentages give the same watts.
     pub fn step(&mut self, field: Field, up: bool) {
         let Some(gpu) = self.gpu() else { return };
         // Nothing to count from while the text is not a number.
-        let Some(value) = number(&self.text(field), field.current(gpu)) else { return };
+        let Some(value) = self.position(field, gpu) else { return };
         let (low, high) = field.range(gpu).unwrap_or(field.possible()).into_inner();
-        let near = value.clamp(low as f64, high as f64);
-        let to = match (near == value, up) {
-            (false, _) => near,
+        let next = |value: f64| match (value.clamp(low as f64, high as f64), up) {
+            (near, _) if near != value => near,
             (_, true) => (value + field.step()).floor().min(high as f64),
             (_, false) => (value - field.step()).ceil().max(low as f64),
         };
+        let mut to = next(value);
+        while !self.differs(field) && field.is_now(to, gpu) && next(to) != to {
+            to = next(to);
+        }
         let forward = if up { to > value } else { to < value };
         if forward {
             self.edit(field, &(to as i64).to_string());
+        }
+    }
+
+    /// The number in a field, or exactly what is set if there is no edit.
+    fn position(&self, field: Field, gpu: &Gpu) -> Option<f64> {
+        let now = field.exact(gpu);
+        match self.edits().and_then(|e| e.get(field)) {
+            Some(text) => number(text, now),
+            None => now,
         }
     }
 
@@ -636,12 +700,15 @@ impl Monitor {
     }
 
     /// The text to put into an input that holds `typed`. `None` if it can stay, so that a poll
-    /// does not disturb someone who types.
-    pub fn correction(&self, field: Field, typed: &str) -> Option<String> {
+    /// does not disturb someone who types. A percentage that only gives the same watts can stay
+    /// while the input has the focus.
+    pub fn correction(&self, field: Field, typed: &str, focused: bool) -> Option<String> {
         let text = self.text(field);
-        let edited = self.edits().is_some_and(|e| e.get(field).is_some());
-        let current = self.gpu().and_then(|gpu| field.current(gpu));
-        let equal = !edited && !blank(&text) && same(typed, current);
+        let says_now = |gpu: &Gpu| match focused {
+            true => field.says_now(typed, gpu),
+            false => number(typed, field.current(gpu)) == field.current(gpu),
+        };
+        let equal = !self.edited(field) && !blank(&text) && self.gpu().is_some_and(says_now);
         (typed != text && !equal).then_some(text)
     }
 
@@ -649,9 +716,11 @@ impl Monitor {
     pub fn slider(&self, field: Field) -> Option<Track> {
         let gpu = self.gpu()?;
         let range = field.range(gpu).filter(|r| r.start() < r.end())?;
-        let current = field.current(gpu)?;
-        let value = number(&self.text(field), Some(current)).unwrap_or(current);
-        Some(Track::new(range, value, current, field.stock()?))
+        let now = field.exact(gpu)?;
+        let value = self.position(field, gpu).unwrap_or(now);
+        // Another percentage for the same watts changes nothing.
+        let applied = if field.is_now(value, gpu) { value } else { now };
+        Some(Track::new(range, value, applied, field.stock()?))
     }
 
     pub fn hint(&self, row: Row) -> Hint {

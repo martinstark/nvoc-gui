@@ -83,6 +83,16 @@ impl Layout {
     }
 }
 
+/// How far to scroll so that a row is within the view, from the top of it if it does not fit.
+pub(super) fn shift((top, bottom): (Pixels, Pixels), view: (Pixels, Pixels)) -> Pixels {
+    let (above, below) = (view.0 - top, view.1 - bottom);
+    if above > Pixels::ZERO || bottom - top > view.1 - view.0 {
+        above
+    } else {
+        below.min(Pixels::ZERO)
+    }
+}
+
 /// The height of the messages. At the default size, a result of four settings fits.
 pub(super) fn messages(window: Pixels, rem: Pixels) -> Pixels {
     (window * 0.175).clamp(dp(84.).to_pixels(rem), dp(240.).to_pixels(rem))
@@ -163,6 +173,17 @@ mod tests {
         for (percent, stacked) in [(100., false), (150., false), (160., true), (200., true)] {
             assert_eq!(fit(940., 1040., percent), [stacked, percent > 195., false], "{percent}");
         }
+    }
+
+    #[test]
+    fn a_row_comes_into_view_as_a_whole() {
+        let shift =
+            |top: f32, bottom: f32| shift((px(top), px(bottom)), (px(100.), px(300.))).as_f32();
+        assert_eq!([shift(100., 160.), shift(150., 210.), shift(240., 300.)], [0.; 3]);
+        assert_eq!([shift(90., 150.), shift(20., 80.)], [10., 80.]);
+        assert_eq!([shift(250., 310.), shift(400., 460.)], [-10., -160.]);
+        // More than there is room for.
+        assert_eq!([shift(150., 400.), shift(50., 400.)], [-50., 50.]);
     }
 
     /// The default and the smallest size of a window at 100%.

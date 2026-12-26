@@ -8,6 +8,11 @@ pub const NAME: &str = "Experimental OC";
 
 const VOLTS: [Field; 2] = [Field::XbarVolts, Field::SysVolts];
 
+/// Why a field is not shown.
+pub(super) fn is_off() -> String {
+    format!("{NAME} is off")
+}
+
 /// The checkbox that shows them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Switch {
@@ -48,7 +53,7 @@ impl Monitor {
         let lacks =
             if field.is_voltage() { self.lacks_voltages() } else { self.lacks_experimental() };
         match field.is_experimental() {
-            true if !self.experimental => Some(format!("{NAME} is off")),
+            true if !self.experimental => Some(is_off()),
             true if lacks => Some("this nvoc lacks support".into()),
             _ => None,
         }

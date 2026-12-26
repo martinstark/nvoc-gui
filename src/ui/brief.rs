@@ -30,6 +30,12 @@ pub(super) fn menu_width(control: Pixels, window: &Window) -> Length {
     if control < dp_px(menu, window) { dp(menu).into() } else { Length::Auto }
 }
 
+/// One of the names in a menu that has another one beside it.
+pub(super) fn name_beside(name: SharedString, beside: f32, window: &Window) -> Div {
+    let room = fit(MENU + beside, window) - beside - REST;
+    div().max_w(dp(room)).py(dp(3.)).line_height(dp(LINE)).whitespace_normal().child(name)
+}
+
 /// The names in a list. Every row is as high as the longest name needs it.
 #[derive(Clone, Default)]
 pub(super) struct Names {

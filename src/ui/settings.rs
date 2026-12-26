@@ -1,17 +1,19 @@
 //! The menu with the settings of the app. It works without a GPU and at any time.
 
 use std::{
+    cell::Cell,
     mem::replace,
+    rc::Rc,
     time::{Duration, Instant},
 };
 
 use gpui::{prelude::*, *};
-use gpui_base::actions::SelectDown;
+use gpui_base::FocusTrapElement;
 use gpui_component::{
-    ActiveTheme, Icon, IconName,
+    ActiveTheme, Disableable, ElementExt, IconName, Selectable, ThemeStyled,
     button::{Button, ButtonVariants},
-    menu::{DropdownMenu, PopupMenuItem},
-    v_flex,
+    checkbox::Checkbox,
+    h_flex, v_flex,
 };
 
 use super::{
@@ -40,6 +42,23 @@ pub struct Settings {
     saving: Task<()>,
     /// Closes the window.
     leaving: Option<Task<()>>,
+    /// Where the button for the menu is.
+    place: Rc<Cell<Bounds<Pixels>>>,
+    menu: Option<Menu>,
+}
+
+/// The menu while it is open. It keeps its place and its size when the scale changes, so that its
+/// buttons stay below the mouse.
+struct Menu {
+    /// Of its upper right corner, from the edges of the window.
+    top: Pixels,
+    right: Pixels,
+    rem: Pixels,
+    focus: FocusHandle,
+    /// Of the buttons for a smaller and a larger scale.
+    steps: [FocusHandle; 2],
+    /// What had the focus before.
+    before: Option<FocusHandle>,
 }
 
 /// Changes are saved one after the other, so that the last one stays.
@@ -89,6 +108,8 @@ impl Settings {
             queue: Queue::default(),
             saving: Task::ready(()),
             leaving: None,
+            place: Rc::default(),
+            menu: None,
         }
     }
 
@@ -105,36 +126,135 @@ impl App {
         }
     }
 
-    pub(super) fn settings_button(&self, cx: &Context<Self>) -> impl IntoElement {
-        let (app, current) = (cx.weak_entity(), self.settings.scale);
-        let switch = self.monitor.switch();
-        Button::new("settings")
+    pub(super) fn settings_button(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let (place, menu) = (self.settings.place.clone(), self.settings.menu.as_ref());
+        let button = Button::new("settings")
             .icon(IconName::Settings)
             .ghost()
+            .selected(menu.is_some())
+            .aria_expanded(menu.is_some())
             .accessibility_label("Settings")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
-                start_at(current, switch.free, menu.focus_handle(cx), window);
-                let item = |scale: UiScale| {
-                    let app = app.clone();
-                    // Only an element can have a name of its own.
-                    PopupMenuItem::element(move |_, _| scale.to_string())
-                        .accessibility_label(format!("UI scale {scale}"))
-                        .checked(scale == current)
-                        .on_click(move |_, window, cx| {
-                            let _ = app.update(cx, |app, cx| app.set_scale(scale, window, cx));
-                        })
-                };
-                // Below the button, with a margin.
-                let room = window.viewport_size().height - dp_px(64., window);
-                let menu = menu
-                    .accessibility_label("Settings")
-                    .scrollable(true)
-                    .max_h(room)
-                    .item(checkbox(&switch, app.clone()))
-                    .separator()
-                    .label("UI scale");
-                UiScale::all().map(item).fold(menu, |menu, item| menu.item(item))
-            })
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(window, cx)));
+        div()
+            .on_prepaint(move |bounds, _, _| place.set(bounds))
+            .child(button)
+            .children(menu.map(|menu| self.menu(menu, window, cx)))
+    }
+
+    fn toggle_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings.menu.is_some() {
+            return self.close_menu(window, cx);
+        }
+        let place = self.settings.place.get();
+        let menu = Menu {
+            top: place.bottom() + dp_px(4., window),
+            right: window.viewport_size().width - place.right(),
+            rem: window.rem_size(),
+            focus: cx.focus_handle(),
+            steps: [cx.focus_handle(), cx.focus_handle()],
+            before: window.focused(cx),
+        };
+        window.focus(&menu.focus, cx);
+        self.settings.menu = Some(menu);
+        cx.notify();
+    }
+
+    pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.settings.menu.take() else { return };
+        if menu.focus.contains_focused(window, cx) {
+            match menu.before {
+                Some(before) => window.focus(&before, cx),
+                None => window.blur(cx),
+            }
+        }
+        cx.notify();
+    }
+
+    fn menu(&self, menu: &Menu, window: &Window, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme();
+        let (scale, switch) = (self.settings.scale, self.monitor.switch());
+        // Everything is measured with the rem size of the menu.
+        let step = |up: bool| {
+            let (icon, name) = match up {
+                true => (IconName::Plus, "Larger UI"),
+                false => (IconName::Minus, "Smaller UI"),
+            };
+            Button::new(name)
+                .icon(icon)
+                .accessibility_label(name)
+                .track_focus(&menu.steps[usize::from(up)])
+                .disabled(scale.step(up).is_none())
+                .on_click(cx.listener(move |this, _, window, cx| this.step_scale(up, window, cx)))
+        };
+        let value = div()
+            .id("value")
+            .role(Role::Status)
+            .aria_label(format!("UI scale {scale}"))
+            .w(dp(56.))
+            .flex_none()
+            .text_center()
+            .child(scale.to_string());
+        let stepper = h_flex()
+            .id("scale")
+            .role(Role::Group)
+            .aria_label("UI scale")
+            .justify_between()
+            .child("UI scale")
+            .child(h_flex().gap_1().child(step(false)).child(value).child(step(true)));
+        let size = window.viewport_size();
+        let margin = px(8.);
+        let place = self.settings.place.clone();
+        let panel = v_flex()
+            .id("panel")
+            .role(Role::Dialog)
+            .aria_label("Settings")
+            .occlude()
+            .popover_style(cx)
+            .text_color(theme.popover_foreground)
+            .text_size(dp(14.))
+            .w(dp(240.))
+            .max_w(size.width - margin * 2.)
+            .max_h(size.height - margin * 2.)
+            .p_3()
+            .gap_3()
+            .child(stepper)
+            .child(div().h(px(1.)).flex_none().bg(theme.border))
+            .child(checkbox(&switch, cx))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_menu(window, cx);
+                }
+            }))
+            // The button closes it by itself.
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                if !place.get().contains(&event.position) {
+                    this.close_menu(window, cx);
+                }
+            }))
+            .focus_trap("settings-menu", &menu.focus);
+        let at = point(size.width - menu.right, menu.top);
+        deferred(
+            anchored()
+                .anchor(Anchor::TopRight)
+                .position(at)
+                .snap_to_window_with_margin(margin)
+                .child(Zoomed { rem: menu.rem, child: panel.into_any_element() }),
+        )
+        .with_priority(1)
+    }
+
+    fn step_scale(&mut self, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(scale) = self.settings.scale.step(up) else { return };
+        self.set_scale(scale, window, cx);
+        // The last step switches its button off, which would lose the focus. The other button does
+        // not get it, since a key that is held down would go back.
+        if let Some(menu) = &self.settings.menu
+            && scale.step(up).is_none()
+            && menu.steps[usize::from(up)].is_focused(window)
+        {
+            window.focus(&menu.focus, cx);
+        }
     }
 
     fn set_scale(&mut self, to: UiScale, window: &mut Window, cx: &mut Context<Self>) {
@@ -207,38 +327,71 @@ impl App {
     }
 }
 
-fn checkbox(switch: &Switch, app: WeakEntity<App>) -> PopupMenuItem {
+fn checkbox(switch: &Switch, cx: &Context<App>) -> impl IntoElement + use<> {
     let Switch { on, free, note } = *switch;
-    let state = if on { "on" } else { "off" };
     let said = note.map(|note| format!(". {note}")).unwrap_or_default();
-    let name = move |_: &mut Window, cx: &mut gpui::App| {
-        let note = note.map(|note| {
-            div().pb(dp(4.)).text_xs().text_color(cx.theme().muted_foreground).child(note)
-        });
-        v_flex().child(NAME).children(note)
-    };
-    let icon = if on { "icons/square-check.svg" } else { "icons/square.svg" };
-    PopupMenuItem::element(name)
-        .icon(Icon::empty().path(icon))
-        // A menu item reports only that it is checked, not that it is not.
-        .accessibility_label(format!("{NAME}, {state}{said}"))
+    let note = note.map(|note| div().text_xs().text_color(cx.theme().muted_foreground).child(note));
+    Checkbox::new("experimental")
+        .label(NAME)
+        .accessibility_label(format!("{NAME}{said}"))
         .checked(on)
         .disabled(!free)
-        .on_click(move |_, window, cx| {
-            let _ = app.update(cx, |app, cx| app.set_experimental(!on, window, cx));
-        })
+        .children(note)
+        .on_click(cx.listener(|this, on, window, cx| this.set_experimental(*on, window, cx)))
 }
 
-/// Opens the menu with this step selected, as if one had gone down to it. `above` says whether
-/// there is another item before the first step.
-fn start_at(scale: UiScale, above: bool, menu: FocusHandle, window: &Window) {
-    // Keys only reach what was drawn.
-    window.on_next_frame(move |window, cx| {
-        let steps = UiScale::all().take_while(|&s| s.factor() <= scale.factor()).count();
-        for _ in 0..steps + usize::from(above) {
-            menu.dispatch_action(&SelectDown, window, cx);
-        }
-    });
+/// Something with a rem size of its own.
+struct Zoomed {
+    rem: Pixels,
+    child: AnyElement,
+}
+
+impl Element for Zoomed {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) -> (LayoutId, ()) {
+        (window.with_rem_size(Some(self.rem), |window| self.child.request_layout(window, cx)), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| self.child.prepaint(window, cx));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        window.with_rem_size(Some(self.rem), |window| self.child.paint(window, cx));
+    }
 }
 
 #[cfg(test)]

@@ -78,6 +78,9 @@ fn the_steps_go_from_100_to_200_by_10() {
     for wrong in [i64::MIN, -100, 0, 1, 90, 99, 101, 105, 199, 201, 210, 1000, i64::MAX] {
         assert_eq!(UiScale::new(wrong), None, "{wrong}");
     }
+    let steps = |up| UiScale::all().map(move |s| s.step(up));
+    assert!(steps(true).eq(UiScale::all().skip(1).map(Some).chain([None])));
+    assert!(steps(false).eq([None].into_iter().chain(UiScale::all().map(Some)).take(11)));
 }
 
 #[test]

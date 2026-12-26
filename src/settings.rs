@@ -25,6 +25,11 @@ impl UiScale {
         Self::all().find(|s| s.0 == percent)
     }
 
+    /// The next one, unless this is the last.
+    pub fn step(self, up: bool) -> Option<Self> {
+        Self::new(if up { self.0 + Self::STEP } else { self.0 - Self::STEP })
+    }
+
     pub fn factor(self) -> f32 {
         self.0 as f32 / 100.
     }

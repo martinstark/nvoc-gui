@@ -202,7 +202,69 @@ fn power_follows_the_whole_watts_of_nvoc() {
     let mut m = ready(&[&odd]);
     assert_eq!(m.text(Field::Power), "104");
     m.edit(Field::Power, "105");
-    assert_eq!(hint(&m, Field::Power), Hint::Pending("104% (599 W) → 105% (600 W)".into()));
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("599 W → 105% (600 W)".into()));
+}
+
+/// `gpu` with these watts and limits, and the percentage that nvoc rounds them to.
+pub fn watts(gpu: &str, now: i64, [min, default, max]: [i64; 3]) -> String {
+    let values = [
+        ("power_limit_w", now),
+        ("power_limit_percent", 100 * now / default),
+        ("power_min_w", min),
+        ("power_default_w", default),
+        ("power_max_w", max),
+    ];
+    values.iter().fold(gpu.to_owned(), |gpu, (key, value)| set(&gpu, key, &value.to_string()))
+}
+
+#[test]
+fn watts_between_two_percentages_are_neither_of_them() {
+    let mut m = ready(&[&watts(&gpu(0, "a"), 577, [400, 575, 600])]);
+    // That is what there is to show, but it is no edit and not set.
+    assert_eq!((m.text(Field::Power).as_str(), m.can_discard()), ("100", false));
+    let track = m.slider(Field::Power).unwrap();
+    assert!(track.value > 100.3 && track.value < 100.4 && track.change().is_none());
+    m.edit(Field::Power, "100");
+    assert_eq!(hint(&m, Field::Power), Hint::Pending("577 W → 100% (575 W)".into()));
+    assert_eq!((m.count(), m.differs(Field::Power)), (1, true));
+    assert!(m.slider(Field::Power).unwrap().change().is_some());
+    assert_eq!(settings(&m), Some(Settings { power_percent: Some(100), ..NONE }));
+    // The next whole ones, on either side.
+    for (up, text) in [(false, "100"), (true, "101")] {
+        m.discard();
+        m.step(Field::Power, up);
+        assert_eq!((m.text(Field::Power).as_str(), m.count()), (text, 1));
+    }
+    // The mouse can go back to what is set, which is no edit.
+    let at = m.slider(Field::Power).unwrap().applied_mark().unwrap();
+    m.drag(Field::Power, at, 3000.);
+    assert_eq!((m.text(Field::Power).as_str(), m.can_discard()), ("100", false));
+}
+
+#[test]
+fn percentages_with_the_same_watts_are_the_same() {
+    // 92% and 93% of 75 W are 69 W.
+    let mut m = ready(&[&watts(&gpu(0, "a"), 69, [50, 75, 80])]);
+    assert_eq!(m.text(Field::Power), "92");
+    m.edit(Field::Power, "93");
+    assert_eq!((m.can_discard(), m.count(), m.can(Act::Apply)), (false, 0, false));
+    // The text stays while someone types, and is what is saved as soon as they leave.
+    assert_eq!(m.correction(Field::Power, "93", true), None);
+    assert_eq!(m.correction(Field::Power, "93", false).as_deref(), Some("92"));
+    assert_eq!(m.correction(Field::Core, " 150", false), None);
+    // A step does not get stuck there, and one back to it is no edit.
+    for (up, text) in [(true, "94"), (false, "91")] {
+        m.step(Field::Power, up);
+        assert_eq!((m.text(Field::Power).as_str(), m.count()), (text, 1));
+        m.step(Field::Power, !up);
+        assert_eq!((m.text(Field::Power).as_str(), m.can_discard()), ("92", false));
+    }
+    // What is out of range is wrong, even if nvoc would turn it into the same.
+    let mut m = ready(&[&watts(&gpu(0, "a"), 80, [50, 75, 80])]);
+    m.edit(Field::Power, "200");
+    assert_eq!(problem(&m, Field::Power), "Allowed: 67% (50 W) to 107% (80 W).");
+    m.edit(Field::Power, "9223372036854775807");
+    assert_eq!(problem(&m, Field::Power), "Allowed: 67% (50 W) to 107% (80 W).");
 }
 
 #[test]
@@ -227,15 +289,15 @@ fn a_poll_never_overwrites_an_edit() {
 #[test]
 fn typing_is_not_disturbed() {
     let mut m = ready(&[&gpu(0, "a")]);
-    assert_eq!(m.correction(Field::Core, "").as_deref(), Some("150"));
+    assert_eq!(m.correction(Field::Core, "", true).as_deref(), Some("150"));
     for typed in ["-", "", "1x", "+200", "150 "] {
         m.edit(Field::Core, typed);
         m.record(info(&[&gpu(0, "a")]), poll(2));
-        assert_eq!(m.correction(Field::Core, typed), None, "{typed}");
+        assert_eq!(m.correction(Field::Core, typed, true), None, "{typed}");
     }
     m.edit(Field::Core, "7");
     m.discard();
-    assert_eq!(m.correction(Field::Core, "7").as_deref(), Some("150"));
+    assert_eq!(m.correction(Field::Core, "7", true).as_deref(), Some("150"));
 }
 
 #[test]

@@ -10,6 +10,7 @@ impl AssetSource for Icons {
         let svg: &[u8] = match path {
             "icons/check.svg" => include_bytes!("../../assets/icons/check.svg"),
             "icons/chevron-down.svg" => include_bytes!("../../assets/icons/chevron-down.svg"),
+            "icons/chevron-right.svg" => include_bytes!("../../assets/icons/chevron-right.svg"),
             "icons/circle-x.svg" => include_bytes!("../../assets/icons/circle-x.svg"),
             "icons/close.svg" => include_bytes!("../../assets/icons/close.svg"),
             "icons/ellipsis.svg" => include_bytes!("../../assets/icons/ellipsis.svg"),
@@ -18,8 +19,6 @@ impl AssetSource for Icons {
             "icons/minus.svg" => include_bytes!("../../assets/icons/minus.svg"),
             "icons/plus.svg" => include_bytes!("../../assets/icons/plus.svg"),
             "icons/settings.svg" => include_bytes!("../../assets/icons/settings.svg"),
-            "icons/square.svg" => include_bytes!("../../assets/icons/square.svg"),
-            "icons/square-check.svg" => include_bytes!("../../assets/icons/square-check.svg"),
             "icons/triangle-alert.svg" => include_bytes!("../../assets/icons/triangle-alert.svg"),
             _ => return Ok(None),
         };

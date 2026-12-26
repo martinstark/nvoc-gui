@@ -5,9 +5,9 @@ use std::time::Duration;
 use super::{
     GpuId, Message, Monitor, Severity, State, Support,
     edit::{EXPERIMENTAL, Field, Row, signed},
-    experimental::NAME,
+    experimental::{NAME, is_off},
     log::What,
-    text::sentence,
+    text::{listed, sentence},
 };
 use crate::nvoc::{
     Action, Change, ClockLock, Ending, Error, ErrorKind, Fate, Fated, Gpu, Outcome, Preview, Sent,
@@ -198,6 +198,8 @@ impl Report {
 pub struct Question {
     pub target: Target,
     pub title: String,
+    /// What it would change, one setting each.
+    pub lines: Vec<String>,
     pub detail: String,
     /// Whether a reset that it is about also clears the experimental offsets.
     pub experimental: bool,
@@ -369,6 +371,7 @@ impl Monitor {
         (work.about.act != Act::Preview && matches!(work.phase, Phase::Running)).then(|| Question {
             target: work.about.change.target.clone(),
             title: "nvoc is not done yet".into(),
+            lines: vec![],
             detail: "Closing the window cancels an open password prompt. Once the password was \
                      accepted, it does not stop nvoc, but you will not see the result."
                 .into(),
@@ -439,31 +442,41 @@ impl Monitor {
     pub fn reset_question(&self) -> Option<Question> {
         let Change { target, action } = self.change(Act::Reset)?;
         let experimental = action.is_experimental();
-        let edits = if self.edits().is_some_and(|e| !e.is_empty()) {
-            " Your changes that are not applied are dropped for each setting that nvoc reports as \
-             reset."
-        } else {
-            ""
+        let gpu = self.gpu()?;
+        let extras = Extras { gpu, limited: !self.lacks_voltages() };
+        let cleared = |row: &Row| match *row {
+            Row::Slider(field) if field.is_experimental() => {
+                experimental && extras.can_clear(field)
+            }
+            _ => true,
         };
-        let extras = Extras { gpu: self.gpu()?, limited: !self.lacks_voltages() };
-        Some(Question {
-            title: format!("Reset {}?", self.current()?.label()),
-            detail: if experimental {
-                format!("{}{edits}", extras.cleared())
-            } else {
-                let how = match self.lacks_experimental() {
-                    true => "update nvoc".into(),
-                    false => format!("switch on {NAME}"),
-                };
-                format!(
-                    "This clears the locked clocks, the core and memory offsets and the power \
-                     limit of this GPU.{}{edits}",
-                    extras.kept(&how)
-                )
-            },
-            target,
-            experimental,
-        })
+        let rows = Row::ALL.into_iter().filter(cleared);
+        let lines: Vec<_> = rows.filter_map(|row| row.show_reset(gpu)).collect();
+        let edited = self.edits().is_some_and(|e| !e.is_empty());
+        let mut detail: Vec<String> = vec![];
+        detail.extend(match (lines.is_empty(), edited) {
+            (false, _) => None,
+            (true, false) => Some("Nothing to reset, the clocks are unlocked anyway.".into()),
+            (true, true) => Some("Nothing to reset, but unapplied changes are dropped.".into()),
+        });
+        detail.extend(if experimental { extras.unread() } else { extras.kept(&self.why_kept()) });
+        detail.extend(extras.fixed());
+        if edited && !lines.is_empty() {
+            detail.push("Unapplied changes are dropped for each setting that is reset.".into());
+        }
+        let title = format!("Reset {}?", self.current()?.label());
+        Some(Question { title, lines, detail: detail.join(" "), target, experimental })
+    }
+
+    /// Why an ordinary reset leaves the experimental settings alone.
+    fn why_kept(&self) -> String {
+        if self.lacks_experimental() { "this nvoc is too old".into() } else { is_off() }
+    }
+
+    /// What the question says after another reading, as long as it is about the same reset.
+    pub fn renewed(&self, asked: &Question) -> Option<Question> {
+        let about = |q: &Question| (q.target.clone(), q.experimental);
+        self.reset_question().filter(|now| about(now) == about(asked))
     }
 }
 
@@ -478,7 +491,6 @@ fn domains(fields: [Field; 2], so: impl Fn(Field) -> bool) -> Option<&'static st
 }
 
 const OFFSETS: [Field; 2] = [Field::Xbar, Field::Sys];
-const VOLTAGES: [Field; 2] = [Field::XbarVolts, Field::SysVolts];
 
 /// What a reset has to do with the experimental settings of a GPU, as far as the reading tells.
 struct Extras<'a> {
@@ -497,67 +509,44 @@ impl Extras<'_> {
         self.is_read(field) && !fixed
     }
 
-    /// Those that are not 0 and can be cleared, or not.
-    fn set(&self, clearable: bool) -> Vec<String> {
+    /// Says that those which are not 0 stay, of the ones that can be cleared or cannot.
+    fn stay(&self, clearable: bool, why: &str) -> Option<String> {
         let set = EXPERIMENTAL.into_iter().filter(|&f| self.can_clear(f) == clearable);
-        set.filter_map(|field| {
+        let set = set.filter_map(|field| {
             let value = field.current(self.gpu).filter(|&v| v != 0.)?;
             Some(format!("{} ({} {})", field.name(), signed(value), field.unit()))
-        })
-        .collect()
-    }
-
-    fn fixed(&self) -> String {
-        match &self.set(false)[..] {
-            [] => String::new(),
-            all => format!(" nvoc cannot change the {} on this card.", all.join(" and the ")),
+        });
+        let set: Vec<_> = set.collect();
+        match set.len() {
+            0 => None,
+            1 => Some(format!("{} stays, {why}.", set[0])),
+            _ => Some(format!("{} stay, {}.", listed(&set), why.replace(" it ", " them "))),
         }
     }
 
-    /// For a reset that includes them.
-    fn cleared(&self) -> String {
-        let plural = |domains: &str| if domains.contains("and") { "s" } else { "" };
-        let mut all: Vec<String> =
-            ["the locked clocks", "the core and memory offsets", "the power limit"]
-                .map(Into::into)
-                .into();
-        let offsets = domains(OFFSETS, |f| self.can_clear(f));
-        all.extend(offsets.map(|d| format!("the {d} offset{}", plural(d))));
-        let voltages = domains(VOLTAGES, |f| self.can_clear(f));
-        all.extend(voltages.map(|d| format!("the {d} voltage{}", plural(d))));
-        let last = all.pop().unwrap_or_default();
-        let unread = domains(OFFSETS, |f| !self.is_read(f)).map(|d| {
-            let it = if d.contains("and") { "them" } else { "it" };
-            format!(
-                " nvoc cannot read the {d} offset{} and may not be able to clear {it}. For an \
-                 ordinary reset, switch off {NAME}.",
-                plural(d)
-            )
-        });
-        let unread = unread.unwrap_or_default();
-        format!("This clears {} and {last}.{}{unread}", all.join(", "), self.fixed())
+    fn fixed(&self) -> Option<String> {
+        self.stay(false, "nvoc cannot change it on this card")
     }
 
-    /// For an ordinary reset, which leaves them set. `how` they can be cleared.
-    fn kept(&self, how: &str) -> String {
+    /// For a reset that includes them.
+    fn unread(&self) -> Vec<String> {
+        let unread = domains(OFFSETS, |f| !self.is_read(f)).map(|d| {
+            let (s, it) = if d.contains("and") { ("s", "them") } else { ("", "it") };
+            format!(
+                "nvoc cannot read the {d} offset{s} and may not be able to clear {it}. For an \
+                 ordinary reset, switch off {NAME}."
+            )
+        });
+        unread.into_iter().collect()
+    }
+
+    /// For an ordinary reset, which leaves them set.
+    fn kept(&self, why: &str) -> Vec<String> {
+        let kept = self.stay(true, why);
         let unread = OFFSETS.into_iter().any(|f| !self.is_read(f));
-        let kept = match &self.set(true)[..] {
-            [] if unread => " XBAR and SYS settings are not touched.".into(),
-            [] => String::new(),
-            [one] => {
-                let other = if unread {
-                    " Other XBAR and SYS settings are not touched either."
-                } else {
-                    ""
-                };
-                format!(" The {one} stays as it is. To clear it too, {how}.{other}")
-            }
-            [rest @ .., last] => format!(
-                " The {} and {last} stay as they are. To clear them too, {how}.",
-                rest.join(", ")
-            ),
-        };
-        kept + &self.fixed()
+        let other = if kept.is_some() { "Other XBAR and SYS settings" } else { "XBAR and SYS" };
+        let other = unread.then(|| format!("{other} are not touched."));
+        kept.into_iter().chain(other).collect()
     }
 }
 

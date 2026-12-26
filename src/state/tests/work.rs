@@ -26,8 +26,7 @@ fn edited() -> Monitor {
 const APPLY: &str = "-d GPU-a --offset=-120 --memory-offset=2000 --power=90 --json";
 const RESET: &str = "reset -d GPU-a --json";
 
-const DROPPED: &str = "Your changes that are not applied are dropped for each setting that nvoc \
-                       reports as reset.";
+const DROPPED: &str = "Unapplied changes are dropped for each setting that is reset.";
 
 /// The three results in order, each "status" or "status: error".
 fn answer(ok: bool, statuses: [&str; 3]) -> String {
@@ -381,7 +380,7 @@ fn a_reset_asks_first_and_takes_the_edits_along() {
     );
     stage.answer(&doc, "", 0);
     let mut m = ready(&[&gpu(0, "a"), &gpu(1, "b")]);
-    assert!(!m.reset_question().unwrap().detail.contains("not applied"));
+    assert!(!m.reset_question().unwrap().detail.contains("Unapplied"));
     m.edit(Field::Core, "-120");
     let question = m.reset_question().unwrap();
     assert_eq!((question.title.as_str(), &question.target), ("Reset 0: A?", &target("a")));

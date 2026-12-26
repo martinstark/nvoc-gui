@@ -6,7 +6,7 @@ use gpui_component::{
     button::Button,
     h_flex,
     input::{Input, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     searchable_list::SearchableListItem,
     select::{SearchableVec, Select, SelectEvent, SelectState},
     v_flex,
@@ -14,7 +14,7 @@ use gpui_component::{
 
 use super::{
     App,
-    brief::{Names, menu_width},
+    brief::{Names, menu_width, name_beside},
     controls::line,
     dialog,
     layout::Layout,
@@ -76,7 +76,8 @@ impl App {
         let shelf = cx.new(|cx| Shelf::new(SearchableVec::new(vec![]), None, window, cx));
         subscriptions.push(cx.subscribe_in(&shelf, window, |this, _, event, window, cx| {
             if let SelectEvent::Confirm(Some(name)) = event {
-                this.monitor.pick(name);
+                this.monitor.choose(name);
+                // If that was refused, the list goes back to what it showed.
                 this.changed(window, cx);
             }
         }));
@@ -144,9 +145,16 @@ impl App {
                 let question = this.monitor.finish_filing(&gpu, edit, result, list);
                 this.changed(window, cx);
                 if let Some((question, edit)) = question {
-                    Self::ask(question, "Replace", window, cx, move |app, window, cx| {
-                        app.file(gpu.clone(), edit.clone(), window, cx);
-                    });
+                    Self::ask(
+                        question,
+                        "Replace",
+                        |_| None,
+                        window,
+                        cx,
+                        move |app, window, cx| {
+                            app.file(gpu.clone(), edit.clone(), window, cx);
+                        },
+                    );
                 }
             });
         });
@@ -172,8 +180,10 @@ impl App {
         });
     }
 
-    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((question, old)) = self.monitor.rename_question() else { return };
+    fn rename(&mut self, old: Name, window: &mut Window, cx: &mut Context<Self>) {
+        // The dialog gives the focus back to what has it now, and the menu is gone by then.
+        window.focus(&self.more, cx);
+        let Some(question) = self.monitor.rename_question(&old) else { return };
         let gpu = question.target;
         let prompt = Prompt {
             title: question.title.into(),
@@ -189,12 +199,20 @@ impl App {
         });
     }
 
-    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((question, edit)) = self.monitor.delete_question() {
+    fn delete(&mut self, name: Name, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.more, cx);
+        if let Some((question, edit)) = self.monitor.delete_question(&name) {
             let gpu = question.target.clone();
-            Self::ask(question, "Delete", window, cx, move |app, window, cx| {
-                app.file(gpu.clone(), edit.clone(), window, cx);
-            });
+            Self::ask(
+                question,
+                "Delete",
+                |_| None,
+                window,
+                cx,
+                move |app, window, cx| {
+                    app.file(gpu.clone(), edit.clone(), window, cx);
+                },
+            );
         }
     }
 
@@ -236,7 +254,7 @@ impl App {
                 .child(text!(id = "text", note));
             let input = Input::new(&input).px(dp(10.)).aria_label("Name");
             let form = v_flex().gap_1().child(input).child(note).into_any_element();
-            dialog(alert, &prompt.title, &prompt.detail, Some(form), window)
+            dialog(alert, &prompt.title, &[], &prompt.detail, Some(form), window, cx)
                 .ok_text(prompt.yes)
                 .on_ok(move |_, window, cx| {
                     let (Some(name), _) = check(cx) else { return false };
@@ -249,11 +267,10 @@ impl App {
     pub(super) fn profiles(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         // Next to the list are a label, buttons and margins.
         let layout = Layout::of(window);
-        let rest = if layout.stacked { 231. } else { 420. };
+        let rest = if layout.stacked { 168. } else { 356. };
         let list = layout.width - dp_px(rest, window);
         let ready = self.monitor.can_file();
-        let picked = ready && self.monitor.picked().is_some();
-        let app = cx.weak_entity();
+        let any = ready && !self.names.is_empty();
         let control = h_flex()
             .flex_wrap()
             .justify_end()
@@ -266,15 +283,9 @@ impl App {
                         .menu_width(menu_width(list, window))
                         .placeholder(self.monitor.profile_placeholder())
                         .accessibility_label("Profile")
-                        .disabled(!ready || self.names.is_empty()),
+                        .disabled(!any),
                 ),
             )
-            .child(Button::new("load").label("Load").disabled(!self.monitor.can_load()).on_click(cx.listener(
-                |this, _, window, cx| {
-                    this.monitor.load();
-                    this.changed(window, cx);
-                },
-            )))
             .child(
                 Button::new("save")
                     .label("Save…")
@@ -282,21 +293,60 @@ impl App {
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
             .child(
-                Button::new("more")
+                // Another GPU gets another one, so that a menu with the names of this one closes.
+                Button::new(SharedString::from(format!("more {:?}", self.monitor.selected())))
+                    .track_focus(&self.more)
                     .icon(IconName::Ellipsis)
-                    .accessibility_label("Rename or delete the profile")
-                    .disabled(!picked)
-                    .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                        let item = |label: &'static str, act: fn(&mut App, &mut Window, &mut Context<App>)| {
-                            let app = app.clone();
-                            PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ = app.update(cx, |app, cx| act(app, window, cx));
-                            })
-                        };
-                        menu.item(item("Rename…", App::rename)).item(item("Delete…", App::delete))
-                    }),
+                    .accessibility_label("Rename or delete a profile")
+                    .disabled(!any)
+                    .dropdown_menu_with_anchor(Anchor::TopRight, filed(&self.names, cx)),
             );
         let (setting, hint) = (self.monitor.profile_setting(), self.monitor.profile_hint());
-        line(setting, control, hint, &self.hints[Row::ALL.len()], window, cx)
+        let i = Row::ALL.len();
+        self.followed(i, line(setting, control, hint, &self.hints[i], window, cx), window)
+    }
+}
+
+/// The menu for one profile, with the space around it, in pixels at 100%.
+const MORE: f32 = 156.;
+
+type Filing = fn(&mut App, Name, &mut Window, &mut Context<App>);
+
+/// The menu with what can be done to a profile that is there. It names the profile, since choosing
+/// it in the list would fill in the controls.
+fn filed(
+    names: &[Name],
+    cx: &Context<App>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
+    let (names, app) = (names.to_vec(), cx.weak_entity());
+    move |menu, window, cx| {
+        let list = |act: Filing| {
+            let (names, app) = (names.clone(), app.clone());
+            move |menu: PopupMenu, window: &mut Window, _: &mut Context<PopupMenu>| {
+                let room = window.viewport_size().height - px(16.);
+                let menu = menu.scrollable(true).max_h(room);
+                let item = |name: &Name| {
+                    let (app, name) = (app.clone(), name.clone());
+                    let title = SharedString::from(name.to_string());
+                    let label = title.clone();
+                    // The mouse has to get to the other item of the first menu.
+                    let text = move |window: &mut Window, _: &mut gpui::App| {
+                        name_beside(title.clone(), MORE, window)
+                    };
+                    PopupMenuItem::element(text).accessibility_label(label).on_click(
+                        move |_, window, cx| {
+                            let _ = app.update(cx, |app, cx| act(app, name.clone(), window, cx));
+                        },
+                    )
+                };
+                names.iter().map(item).fold(menu, PopupMenu::item)
+            }
+        };
+        menu.submenu("Rename", window, cx, list(App::rename)).submenu(
+            "Delete",
+            window,
+            cx,
+            list(App::delete),
+        )
     }
 }

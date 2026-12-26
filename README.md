@@ -43,8 +43,8 @@ nvoc-gui runs as your user and changes settings through `pkexec /usr/bin/nvoc`, 
 - **Edit** a slider or value. Sliders move in round steps, type a value for anything in between. Unapplied changes are amber. Nothing reaches the GPU yet.
 - **Preview** shows what nvoc would do. No password needed.
 - **Apply** sends the unapplied settings.
-- **Reset** restores the defaults and unlocks the clocks.
-- **Profiles** are saved per GPU. Loading one only fills in the controls, press Apply to use it.
+- **Reset** lists what changes, then restores the defaults and unlocks the clocks.
+- **Profiles** are saved per GPU. Choosing one fills in the controls, press Apply to use it.
 - **UI scale** is in the settings menu, top right, from 100% to 200%.
 - **Experimental OC**, in the same menu and off by default, adds XBAR and SYS offset and voltage overclocking through an undocumented NVIDIA interface. Reset only clears them while experimental is on.
 

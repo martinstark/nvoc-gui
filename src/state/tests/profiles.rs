@@ -1,5 +1,5 @@
 use super::{
-    edit::{gpu, ready, set, settings},
+    edit::{gpu, ready, set, settings, watts},
     *,
 };
 use crate::{
@@ -110,7 +110,7 @@ fn loading_fills_in_the_controls_and_applies_nothing() {
     assert_eq!(severity, Severity::Info);
     assert_eq!(
         (title.as_str(), detail.as_str()),
-        ("“Quiet” was loaded into the controls for 0: A", "This did not change the GPU.")
+        ("“Quiet” was filled in for 0: A", "This did not change the GPU.")
     );
 }
 
@@ -413,7 +413,7 @@ fn nothing_is_loaded_while_the_controls_are_blocked() {
     m.begin(Act::Apply, &gpu_a, at(2)).unwrap();
     assert!(!m.can_file());
     m.load();
-    assert!(m.draft().is_none() && m.delete_question().is_none());
+    assert!(m.draft().is_none() && m.delete_question(&name("Quiet")).is_none());
     assert_eq!(m.text(Field::Core), "50");
     assert!(entries(&m).is_empty());
 
@@ -490,8 +490,8 @@ fn saving_leaves_out_what_is_not_there() {
     assert_eq!(draft.values, Values { core_offset_mhz: None, clock_lock: None, ..READ });
     let expected = "It will hold: memory offset +1000 MHz, power limit 100%.\n\
                     Not known and left out: core offset.\n\
-                    nvoc last unlocked the clocks. A profile cannot store that, so loading it will \
-                    not unlock them.";
+                    nvoc last unlocked the clocks. A profile cannot store that, so it will not unlock \
+                    them.";
     assert_eq!(draft.detail, expected);
     // One that was typed can be stored.
     m.edit(Field::MinClock, "300");
@@ -565,33 +565,238 @@ fn values_that_could_not_be_applied_cannot_be_saved() {
     }
 }
 
+const LAST: &str = "The GPU has all values of this profile. The clock lock is what nvoc last \
+                    applied.";
+
+/// The hint of a profile that the GPU does not have: a short text, and all of it.
+fn hint_of(m: &Monitor) -> (bool, String, String) {
+    match m.profile_hint() {
+        Hint::Pending(text) => (true, text.short, text.full),
+        Hint::Plain(text) => (false, text.short, text.full),
+        hint => panic!("{hint:?}"),
+    }
+}
+
 #[test]
-fn says_whether_the_controls_show_the_picked_profile() {
-    let shows = Hint::Match("The controls show this profile.".into());
-    let differs = |what: &str| {
-        let full = format!("The controls differ from this profile in: {what}.");
-        Hint::Plain(Brief::new(format!("Differs in: {what}."), full))
-    };
+fn says_whether_the_gpu_has_the_picked_profile() {
     let mut m = with(Values { power_limit_percent: None, ..FULL });
-    assert_eq!(m.profile_hint(), differs("core offset, memory offset, clock lock"));
+    let differs = |what: &str| format!("The GPU differs from this profile in: {what}.");
+    let three = differs("core offset, memory offset, clock lock");
+    let differ = (false, "3 settings differ".into(), three.clone());
+    let filled = (true, "Not applied".into(), format!("The controls show this profile. {three}"));
+    assert_eq!(hint_of(&m), differ);
     m.load();
-    assert_eq!(m.profile_hint(), shows);
+    assert_eq!(hint_of(&m), filled);
     // It says nothing about the power limit.
     m.edit(Field::Power, "80");
-    assert_eq!(m.profile_hint(), shows);
-    m.edit(Field::MaxClock, "2501");
-    m.edit(Field::Core, "x");
-    assert_eq!(m.profile_hint(), differs("core offset, clock lock"));
-    m.load();
-    assert_eq!(m.profile_hint(), shows);
+    assert_eq!(hint_of(&m), filled);
+    for text in ["-121", "x", ""] {
+        m.edit(Field::Core, text);
+        assert_eq!(hint_of(&m), differ);
+    }
+    // By hand is as good.
+    m.edit(Field::Core, " -120 ");
+    assert_eq!(hint_of(&m), filled);
     m.discard();
-    assert_ne!(m.profile_hint(), shows);
+    assert_eq!(hint_of(&m), differ);
+
+    // The GPU gets one after the other.
+    m.load();
+    let one = set(&gpu(0, "a"), "gpu_offset_mhz", "-120");
+    let two = set(&one, "mem_offset_mhz", "2000");
+    m.record(info(&[&one, &gpu(1, "b")]), poll(3));
+    assert!(hint_of(&m).2.ends_with(&differs("memory offset, clock lock")));
+    m.discard();
+    assert_eq!(hint_of(&m).1, "2 settings differ");
+    m.record(info(&[&two, &gpu(1, "b")]), poll(4));
+    assert_eq!(hint_of(&m), (false, "1 setting differs".into(), differs("clock lock")));
 
     // Another window replaced it.
-    m.load();
     m.shelve(&target("a"), Ok(vec![profile("Quiet", READ)]));
-    assert_ne!(m.profile_hint(), shows);
+    assert_eq!(hint_of(&m).2, differs("core offset, memory offset"));
     assert!(matches!(with(EMPTY).profile_hint(), Hint::Plain(t) if t.short.contains("empty")));
+}
+
+#[test]
+fn a_profile_is_active_if_the_gpu_has_all_of_it() {
+    let active = |full: &str| Hint::Match(Brief::new("Active", full));
+    let mut m = with(READ);
+    assert_eq!(m.profile_hint(), active(LAST));
+    // Whatever the controls show.
+    m.load();
+    assert_eq!(m.profile_hint(), active(LAST));
+    m.edit(Field::Core, "10");
+    assert_eq!(m.profile_hint(), active(LAST));
+    let m = with(Values { clock_lock: None, ..READ });
+    assert_eq!(m.profile_hint(), active("The GPU has all values of this profile."));
+
+    // Nobody knows the lock, or there is none.
+    for lock in [r#"{"state":"unknown"}"#, r#"{"state":"unlocked"}"#, "null"] {
+        let gpu = set(&gpu(0, "a"), "gpu_clock_lock", lock);
+        let mut m = with(READ);
+        m.record(info(&[&gpu]), poll(3));
+        let lock = "The GPU differs from this profile in: clock lock. nvoc knows of no clock lock.";
+        assert_eq!(hint_of(&m), (false, "1 setting differs".into(), lock.into()));
+        m.load();
+        let shown = format!("The controls show this profile. {lock}");
+        assert_eq!(hint_of(&m), (true, "Not applied".into(), shown));
+        assert_eq!(m.count(), 1);
+        m.shelve(&target("a"), Ok(vec![profile("Quiet", Values { clock_lock: None, ..READ })]));
+        assert!(matches!(m.profile_hint(), Hint::Match(_)));
+    }
+    // An offset that is not read is not the same either.
+    let mut m = with(READ);
+    m.record(info(&[&set(&gpu(0, "a"), "gpu_offset_mhz", "null")]), poll(3));
+    assert_eq!(hint_of(&m).2, "The GPU differs from this profile in: core offset.");
+}
+
+#[test]
+fn a_profile_is_compared_by_the_watts() {
+    let power = |percent| Values { power_limit_percent: Some(percent), ..EMPTY };
+    let on = |values, now, limits| {
+        let mut m = with(values);
+        m.record(info(&[&watts(&gpu(0, "a"), now, limits)]), poll(3));
+        m
+    };
+    let low = [50, 75, 80];
+    // 577 W are close to 100%, but not that.
+    let mut m = on(power(100), 577, [400, 575, 600]);
+    assert_eq!(hint_of(&m).1, "1 setting differs");
+    m.load();
+    assert_eq!((hint_of(&m).1.as_str(), m.count()), ("Not applied", 1));
+    assert_eq!(settings(&m).unwrap().power_percent, Some(100));
+    // 93% of 75 W are the same as 92%.
+    let mut m = on(power(93), 69, low);
+    assert!(matches!(m.profile_hint(), Hint::Match(_)));
+    m.load();
+    let again = Hint::Again("Same as now, sent anyway.".into());
+    assert_eq!((m.hint(Row::Slider(Field::Power)), m.count()), (again, 0));
+    assert_eq!(settings(&m).unwrap().power_percent, Some(93));
+    // The rest of a profile is still there to be applied once its power limit was.
+    let mut m = on(Values { core_offset_mhz: Some(-50), ..power(93) }, 75, low);
+    m.load();
+    apply(&mut m, &[(Part::PowerLimit, DONE), (Part::GpuOffset, Fate::Unreported)]);
+    m.record(info(&[&watts(&gpu(0, "a"), 69, low)]), poll(5));
+    assert_eq!((m.edited(Field::Power), m.count()), (false, 1));
+    assert_eq!(hint_of(&m).1, "Not applied");
+}
+
+#[test]
+fn choosing_a_profile_fills_it_in_every_time() {
+    let quiet = name("Quiet");
+    let mut m = ready(&[&gpu(0, "a"), &gpu(1, "b")]);
+    m.shelve(&target("a"), Ok(vec![profile("Quiet", FULL), profile("Loud", READ)]));
+    m.choose(&quiet);
+    let filled = settings(&m);
+    assert_eq!(filled.unwrap().core_mhz, Some(-120));
+    assert_eq!(m.picked().unwrap().name, quiet);
+    assert_eq!((entries(&m).len(), hint_of(&m).0), (1, true));
+    // The same one again, after Discard, after an edit, and just so.
+    m.discard();
+    assert_eq!(settings(&m), None);
+    for text in ["7", "nonsense", "-120"] {
+        m.choose(&quiet);
+        assert_eq!(settings(&m), filled);
+        m.edit(Field::Core, text);
+        m.edit(Field::MinClock, "1");
+    }
+    m.choose(&quiet);
+    assert_eq!(settings(&m), filled);
+    assert!(told(&m).2.contains("It replaced your changes that were not applied."));
+    m.choose(&name("Loud"));
+    assert_eq!((settings(&m), m.count()), (Some(READ_SETTINGS), 0));
+    // One that is not there changes nothing.
+    let before = (m.edits().cloned(), entries(&m));
+    m.choose(&name("Gone"));
+    assert_eq!((m.edits().cloned(), entries(&m)), before);
+    assert_eq!(m.picked().unwrap().name, name("Loud"));
+}
+
+#[test]
+fn choosing_a_profile_does_nothing_while_the_controls_are_blocked() {
+    let block: [fn(&mut Monitor); 4] = [
+        |m| {
+            let Some(Press::Start(gpu)) = m.press(Act::Apply) else { panic!() };
+            m.begin(Act::Apply, &gpu, at(2)).unwrap();
+        },
+        |m| m.record(failed(), poll(3)),
+        |m| m.record_check(capabilities(&[]), at(2)),
+        |m| assert!(m.begin_filing()),
+    ];
+    for block in block {
+        let mut m = with(FULL);
+        m.shelve(&target("a"), Ok(vec![profile("Quiet", FULL), profile("Loud", READ)]));
+        m.edit(Field::Core, "50");
+        block(&mut m);
+        let before = (m.edits.clone(), entries(&m));
+        m.choose(&name("Loud"));
+        assert_eq!((m.edits.clone(), entries(&m)), before);
+        // The list shows this one again.
+        m.record(both(), poll(4));
+        assert_eq!(m.picked().unwrap().name, name("Quiet"));
+        assert_eq!(m.text(Field::Core), "50");
+    }
+}
+
+#[test]
+fn nothing_is_filled_in_unless_a_profile_is_chosen() {
+    let mut m = ready(&[&gpu(0, "a"), &gpu(1, "b")]);
+    let list = || Ok(vec![profile("Quiet", FULL), profile("Loud", READ)]);
+    m.shelve(&target("a"), list());
+    m.shelve(&target("b"), list());
+    assert!(m.picked().is_none() && m.edits.is_empty());
+    m.choose(&name("Quiet"));
+    m.discard();
+    m.select(b());
+    m.select(a());
+    m.shelve(&target("a"), Ok(vec![profile("Quiet", Values { core_offset_mhz: Some(1), ..FULL })]));
+    m.record(both(), poll(3));
+    assert_eq!(m.picked().unwrap().name, name("Quiet"));
+    assert!(m.edits.is_empty() && !hint_of(&m).0);
+}
+
+#[test]
+fn saving_picks_the_profile_and_marks_nothing() {
+    let mut m = with(FULL);
+    m.edit(Field::Memory, "2000");
+    let edits = m.edits().cloned();
+    let draft = m.draft().unwrap();
+    let new = profile("New", draft.values);
+    m.begin_filing();
+    m.finish_filing(&draft.gpu, Edit::Save(new.clone()), Ok(()), Ok(vec![new.clone()]));
+    assert_eq!((m.picked(), m.edits().cloned()), (Some(&new), edits));
+    // It is what the controls show.
+    assert_eq!((hint_of(&m).0, m.count()), (true, 1));
+    m.discard();
+    let draft = m.draft().unwrap();
+    m.begin_filing();
+    let new = profile("New", draft.values);
+    m.finish_filing(&draft.gpu, Edit::Replace(new.clone()), Ok(()), Ok(vec![new]));
+    assert_eq!(
+        (m.profile_hint(), m.can_discard()),
+        (Hint::Match(Brief::new("Active", LAST)), false)
+    );
+}
+
+#[test]
+fn renaming_and_deleting_need_no_choice() {
+    let list = |names: &[&str]| Ok(names.iter().map(|n| profile(n, FULL)).collect::<Vec<_>>());
+    let mut m = with(FULL);
+    m.shelve(&target("a"), list(&["Quiet", "Loud"]));
+    m.edit(Field::Core, "50");
+    let mut finish = |edit, left: &[&str]| {
+        assert!(m.begin_filing());
+        m.finish_filing(&target("a"), edit, Ok(()), list(left));
+        assert_eq!((m.text(Field::Core), m.count()), ("50".into(), 1));
+        m.picked().map(|p| p.name.to_string())
+    };
+    // The picked one stays, whatever happens to others.
+    let rename = |from, to| Edit::Rename(name(from), name(to));
+    assert_eq!(finish(rename("Loud", "Max"), &["Quiet", "Max"]).as_deref(), Some("Quiet"));
+    assert_eq!(finish(Edit::Delete(name("Max")), &["Quiet"]).as_deref(), Some("Quiet"));
+    assert_eq!(finish(rename("Quiet", "Still"), &["Still"]).as_deref(), Some("Still"));
+    assert_eq!(finish(Edit::Delete(name("Still")), &["Quiet"]), None);
+    assert_eq!(finish(rename("Quiet", "Loud"), &["Loud"]), None);
 }
 
 #[test]
@@ -632,14 +837,16 @@ fn replacing_and_deleting_ask_first() {
     assert!(question.detail.contains("core offset +150 MHz"));
     assert!(entries(&m).is_empty() && !m.filing);
 
-    let (question, edit) = m.delete_question().unwrap();
+    let (question, edit) = m.delete_question(&name("Quiet")).unwrap();
     assert_eq!((question.title.as_str(), edit), ("Delete “Quiet”?", Edit::Delete(name("Quiet"))));
     assert_eq!(question.target, target("a"));
     assert!(question.detail.starts_with("For 0: A.\n"));
 
-    let (question, old) = m.rename_question().unwrap();
-    assert_eq!((question.title.as_str(), old), ("Rename “Quiet”", name("Quiet")));
+    let question = m.rename_question(&name("Quiet")).unwrap();
+    assert_eq!(question.title, "Rename “Quiet”");
     assert_eq!((question.target, question.detail.as_str()), (target("a"), "For 0: A."));
+    let gone = name("Gone");
+    assert!(m.delete_question(&gone).is_none() && m.rename_question(&gone).is_none());
 }
 
 #[test]

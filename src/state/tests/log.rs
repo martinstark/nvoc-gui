@@ -329,7 +329,7 @@ fn a_load_stays_true_after_what_follows() {
     m.pick(&name);
     m.load();
     let text = entries(&m)[0].spoken();
-    for lasting in ["was loaded", "did not change the GPU", "replaced your changes", "0: A"] {
+    for lasting in ["was filled in", "did not change the GPU", "replaced your changes", "0: A"] {
         assert!(text.contains(lasting), "{text}");
     }
     assert!(!text.contains("yet"), "{text}");
@@ -449,7 +449,7 @@ fn a_load_replaces_the_load_before_it() {
         load(&mut m, "a", &i.to_string(), -i);
         assert_eq!(entries(&m).len(), 2);
         ids.push(m.news().unwrap().id);
-        assert!(m.news().unwrap().text.starts_with(&format!("“{i}” was loaded")));
+        assert!(m.news().unwrap().text.starts_with(&format!("“{i}” was filled in")));
     }
     // Each one is news, so it is announced and scrolls the list to the top.
     assert!(ids.is_sorted_by(|a, b| a < b), "{ids:?}");
@@ -459,10 +459,10 @@ fn a_load_replaces_the_load_before_it() {
     m.select(b());
     load(&mut m, "b", "z", -1);
     let expected = [
-        "“z” was loaded into the controls for 1: B",
-        "“y” was loaded into the controls for 0: A",
+        "“z” was filled in for 1: B",
+        "“y” was filled in for 0: A",
         "“x” was deleted for 0: A",
-        "“25” was loaded into the controls for 0: A",
+        "“25” was filled in for 0: A",
     ];
     assert_eq!(titles(&m)[..4], expected);
 }
