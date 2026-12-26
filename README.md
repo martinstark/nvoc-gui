@@ -34,11 +34,9 @@ The optional policy lets nvoc-gui run any nvoc command as root during those 5 mi
 
 ### Polkit agent
 
-nvoc-gui runs as your user and changes settings through `pkexec /usr/bin/nvoc`, which needs a polkit agent to ask for your password. GNOME and KDE Plasma have one built in. On Sway and similar, install one such as `mate-polkit` and start it from your config:
+nvoc-gui runs as your user and changes settings through `pkexec /usr/bin/nvoc`, which needs a polkit agent to ask for your password.
 
-```
-exec /usr/lib/mate-polkit/polkit-mate-authentication-agent-1
-```
+[ArchWiki Polkit](https://wiki.archlinux.org/title/Polkit)
 
 ## Usage
 
@@ -48,15 +46,9 @@ exec /usr/lib/mate-polkit/polkit-mate-authentication-agent-1
 - **Reset** restores the defaults and unlocks the clocks.
 - **Profiles** are saved per GPU. Loading one only fills in the controls, press Apply to use it.
 - **UI scale** is in the settings menu, top right, from 100% to 200%.
-- **Experimental OC**, in the same menu and off by default, adds XBAR and SYS offsets and voltages through an undocumented NVIDIA interface. Reset only clears them while it is on.
+- **Experimental OC**, in the same menu and off by default, adds XBAR and SYS offset and voltage overclocking through an undocumented NVIDIA interface. Reset only clears them while experimental is on.
 
 Profiles and settings are stored in `~/.config/nvoc-gui/`.
-
-### Locked clocks
-
-NVML can't read locked clocks back, so nvoc-gui shows what nvoc last applied. It is `n/a` after a reboot until nvoc sets them, and out of date if another tool changes them.
-
-> **Warning:** A high core offset may only be stable with its clock lock.
 
 ## Development
 
