@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme, Icon, IconName, Sizable, StyledExt,
+    ActiveTheme, Icon, IconName, InteractiveElementExt, Sizable, StyledExt,
     dialog::{AlertDialog, DialogDescription, DialogId},
     h_flex,
     input::InputState,
@@ -34,7 +34,7 @@ use crate::{
 use brief::{Names, explain, is_cut, menu_width};
 use chart::chart;
 pub use icons::Icons;
-use layout::Layout;
+use layout::{CHART, CHART_GAP, GAP, Layout};
 use messages::Messages;
 use scale::{dp, dp_px};
 pub use settings::Settings;
@@ -95,6 +95,9 @@ pub struct App {
     names: Vec<Name>,
     messages: Messages,
     settings: Settings,
+    /// Of everything above the messages, and of the controls while the charts stay.
+    page: ScrollHandle,
+    rows: ScrollHandle,
     /// Of the hints below the settings and the profiles.
     hints: [FocusHandle; Row::ALL.len() + 1],
     /// The question before the window closes, while it is open.
@@ -146,6 +149,8 @@ impl App {
             names: vec![],
             messages: Messages::new(cx),
             settings,
+            page: ScrollHandle::new(),
+            rows: ScrollHandle::new(),
             hints: std::array::from_fn(|_| cx.focus_handle()),
             closing: None,
             work: Task::ready(()),
@@ -256,7 +261,7 @@ impl App {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .min_h(dp(98.))
+                .min_h(dp(CHART))
                 .px_3()
                 .py_1()
                 .border_1()
@@ -277,11 +282,59 @@ impl App {
                     cx,
                 )))
         };
-        let rows = Metric::ALL.chunks(if Layout::of(window).narrow { 1 } else { 2 });
-        let row = |r: &[Metric]| {
-            h_flex().flex_1().items_stretch().gap_3().children(r.iter().map(|&m| card(m)))
+        let layout = Layout::of(window);
+        let across = match layout.columns {
+            Some(columns) => columns.charts,
+            None if layout.narrow => 1,
+            None => 2,
         };
-        v_flex().flex_1().max_h(dp(640.)).gap_3().children(rows.map(row).collect::<Vec<_>>())
+        // Beside the controls, they have all the height for themselves.
+        let highest = if layout.columns.is_some() { 960. } else { 314. };
+        let rows = Metric::ALL.chunks(across);
+        let row = |r: &[Metric]| {
+            let cards = r.iter().map(|&m| card(m));
+            h_flex().flex_1().items_stretch().gap(dp(CHART_GAP)).children(cards)
+        };
+        let max = rows.len() as f32 * (highest + CHART_GAP) - CHART_GAP;
+        let max = if layout.narrow { 640. } else { max };
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .max_h(dp(max))
+            .gap(dp(CHART_GAP))
+            .children(rows.map(row).collect::<Vec<_>>())
+    }
+
+    /// The controls with the charts below or beside them. Elements keep their ids in every layout,
+    /// and so the focus and open menus.
+    fn body(&self, now: Duration, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        let columns = Layout::of(window).columns;
+        let still = columns.is_some_and(|c| c.still);
+        // Room for the ring of the first control, and for the scrollbar.
+        let (above, beside) = (dp(4.), dp(8.));
+        let rows = div().id("controls").child(self.controls(window, cx)).when(still, |this| {
+            this.size_full()
+                .pt(above)
+                .pr(beside)
+                .overflow_y_scroll()
+                .lock_scroll_axis()
+                .track_scroll(&self.rows)
+        });
+        let rows = div()
+            .relative()
+            .child(rows)
+            .when_some(columns, |this, columns| this.flex_none().w(columns.controls))
+            .when(still, |this| this.mt(-above).vertical_scrollbar(&self.rows));
+        div()
+            .flex()
+            .flex_1()
+            .map(|this| match columns {
+                Some(_) => this.flex_row().gap(dp(GAP)),
+                None => this.flex_col().gap_3(),
+            })
+            .when(still, |this| this.min_h_0())
+            .child(rows)
+            .child(self.charts(now, window, cx))
     }
 }
 
@@ -406,16 +459,25 @@ impl Render for App {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.drawn = true;
         let now = now();
+        let layout = Layout::of(window);
         let page = v_flex().flex_1().p_4().gap_3().child(self.header(window, cx));
+        // Then only the controls scroll.
+        let still = self.monitor.has_readings() && layout.columns.is_some_and(|c| c.still);
         let page = if self.monitor.has_readings() {
-            page.child(self.controls(window, cx)).child(self.charts(now, window, cx))
+            page.child(self.body(now, window, cx)).when(still, |this| this.min_h_0())
         } else {
             page.children(self.monitor.problem().map(|m| placeholder(m, cx)))
         };
         let footer =
             (self.monitor.ready() || self.settings.touched).then(|| self.footer(now, window, cx));
-        let (within, below) = if Layout::of(window).low { (footer, None) } else { (None, footer) };
-        let content = v_flex().min_h_full().child(page).children(within);
+        let (within, below) = if layout.low { (footer, None) } else { (None, footer) };
+        let content = v_flex()
+            .map(|this| if still { this.h_full() } else { this.min_h_full().flex_none() })
+            .child(page)
+            .children(within);
+        let page = v_flex().id("page").size_full().child(content).when(!still, |this| {
+            this.overflow_y_scroll().lock_scroll_axis().track_scroll(&self.page)
+        });
         v_flex()
             .size_full()
             .bg(cx.theme().background)
@@ -424,7 +486,9 @@ impl Render for App {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .child(div().size_full().overflow_y_scrollbar().child(content)),
+                    .relative()
+                    .child(page)
+                    .when(!still, |this| this.vertical_scrollbar(&self.page)),
             )
             .children(below)
     }

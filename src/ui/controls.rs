@@ -591,10 +591,10 @@ pub(super) fn line(
     };
     let mark = mark.map(|color| div().size(dp(6.)).flex_none().rounded_full().bg(color));
     let summary = setting.summary();
-    let stacked = Layout::of(window).stacked;
+    let Layout { stacked, width: all, .. } = Layout::of(window);
     // Next to it are the name, the mark and margins.
     let rest = if stacked { 82. } else { 270. };
-    let room = window.viewport_size().width - dp_px(rest, window);
+    let room = all - dp_px(rest, window);
     let more = hint.full != hint.short || is_cut(&hint.short, rems(0.75), room, window, cx);
     let full = SharedString::from(hint.full);
     let name = div().text_sm().font_medium().child(setting.label);
@@ -602,7 +602,7 @@ pub(super) fn line(
         div().text_xs().text_color(theme.muted_foreground).truncate().child(summary.short.clone());
     // Next to it are the name, which is a little wider than normal text, and margins.
     let used = width(setting.label, rems(0.875), window, cx) + dp_px(80., window);
-    let room = window.viewport_size().width - used;
+    let room = all - used;
     let cut = stacked && is_cut(&summary.short, rems(0.75), room, window, cx);
     let head = if stacked {
         h_flex().gap_2().child(name.flex_none()).child(now.flex_1().min_w_0().text_right())

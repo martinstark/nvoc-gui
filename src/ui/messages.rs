@@ -17,7 +17,7 @@ use jiff::ZonedDateTime;
 use super::{
     App,
     brief::{explained, is_cut},
-    icon,
+    icon, layout,
     scale::{dp, dp_px},
 };
 use crate::state::{Entry, Report, Severity};
@@ -65,9 +65,7 @@ impl App {
         window: &Window,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        // At the default size, a result of four settings fits.
-        let height = window.viewport_size().height * 0.175;
-        let height = height.clamp(dp_px(84., window), dp_px(240., window));
+        let height = layout::messages(window.viewport_size().height, window.rem_size());
         v_flex()
             .relative()
             .flex_none()

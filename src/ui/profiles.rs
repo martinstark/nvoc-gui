@@ -248,8 +248,9 @@ impl App {
 
     pub(super) fn profiles(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         // Next to the list are a label, buttons and margins.
-        let rest = if Layout::of(window).stacked { 231. } else { 420. };
-        let list = window.viewport_size().width - dp_px(rest, window);
+        let layout = Layout::of(window);
+        let rest = if layout.stacked { 231. } else { 420. };
+        let list = layout.width - dp_px(rest, window);
         let ready = self.monitor.can_file();
         let picked = ready && self.monitor.picked().is_some();
         let app = cx.weak_entity();
