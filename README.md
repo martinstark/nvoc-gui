@@ -11,10 +11,16 @@ Monitor clocks, temperature and power draw. Adjust core offset, memory offset, p
 - Linux, Wayland or X11 (X11 is untested)
 - Blackwell GPU (GeForce RTX 50-series or RTX PRO Blackwell)
 - nvidia-open 555+ driver
-- nvoc 0.5.0+ at `/usr/bin/nvoc`. Not released yet: with 0.4.0 you get readings, but can't change settings
+- nvoc 0.5.0+ at `/usr/bin/nvoc`
 - polkit and a polkit agent
 
 ## Install
+
+### AUR (Arch Linux)
+
+```bash
+paru -S nvoc-gui
+```
 
 ### From source
 
